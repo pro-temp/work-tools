@@ -1,0 +1,7 @@
+{
+  "name": "conversation-storage",
+  "displayName": "设备存储",
+  "version": "1.0.0",
+  "description": "查看本机 Antigravity 存储占用，按项目和体积管理主会话与子智能体会话。",
+  "logo": "assets/logo.svg"
+}

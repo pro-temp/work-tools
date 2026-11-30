@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>设备存储</title>
+  <script src="/preload.js"></script>
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <symbol id="icon-drive" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="4"/><path d="M3 13h18M7 16.5h4m6 0h.1"/></symbol>
+    <symbol id="icon-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 7v5l3.5 2"/></symbol>
+    <symbol id="icon-archive" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="5" rx="1.5"/><path d="M5 9v10h14V9m-10 4h6"/></symbol>
+    <symbol id="icon-refresh" viewBox="0 0 24 24"><path d="M20 5v5h-5m5-.5a8 8 0 1 0 .2 5"/></symbol>
+  </svg>
+  <div id="panel">
+    <header>
+      <div class="between">
+        <h1><svg class="brand icon" aria-hidden="true"><use href="#icon-drive"/></svg>设备存储</h1>
+        <button id="refresh" type="button"><svg class="icon" aria-hidden="true"><use href="#icon-refresh"/></svg><span id="refresh-label">刷新</span></button>
+      </div>
+      <nav id="tabs" aria-label="存储视图">
+        <button data-view="overview" aria-current="page" disabled>总览</button><button data-view="active" disabled>活跃</button>
+        <button data-view="archived" disabled>已归档</button><button data-view="all" disabled>全部</button>
+      </nav>
+    </header>
+    <main id="content">
+      <div id="loading" class="empty">正在读取设备存储…</div>
+      <section id="overview" hidden>
+        <h2>此设备</h2>
+        <div class="card">
+          <div class="action-row"><svg class="tile icon" aria-hidden="true"><use href="#icon-clock"/></svg>
+            <div class="grow"><h3>清理旧会话</h3><p id="old-count"></p></div><button id="old" disabled>查看</button></div>
+          <div class="action-row"><svg class="tile icon" aria-hidden="true"><use href="#icon-archive"/></svg>
+            <div class="grow"><h3>已归档的会话</h3><p id="archived-count"></p></div><button id="manage" disabled>管理</button></div>
+        </div>
+        <section class="storage-section">
+          <h2>Antigravity 占用</h2>
+          <div id="total-bytes" class="total"></div>
+          <div id="segments" class="segments" aria-hidden="true"></div>
+          <dl id="legend" class="legend"></dl>
+          <details><summary>会话存储占用明细</summary><dl id="breakdown" class="metrics"></dl></details>
+        </section>
+        <h2>各文件夹的存储用量</h2>
+        <div class="card folders">
+          <div class="between"><h3>应用数据文件夹</h3><strong id="folder-size" class="number"></strong><button id="browse">浏览</button></div>
+          <p id="root-path" class="path"></p>
+          <details><summary>子目录明细</summary><dl id="folders" class="metrics"></dl></details>
+        </div>
+        <p id="scan-time" class="footnote"></p>
+      </section>
+      <section id="manager" hidden aria-label="会话管理">
+        <div class="filters">
+          <input id="search" type="search" aria-label="搜索会话" placeholder="搜索标题、摘要、ID 或项目名">
+          <label>项目<select id="project"></select></label>
+          <label>未活跃<select id="age"><option value="0">全部时长</option><option value="7">超过 7 天</option><option value="30">超过 30 天</option><option value="90">超过 90 天</option></select></label>
+          <label>排序<select id="sort"><option value="totalBytes">总占用降序</option><option value="ownBytes">自身占用降序</option><option value="updated">最近更新</option><option value="childCount">子智能体数</option></select></label>
+        </div>
+        <div class="list-head"><label><input type="checkbox" id="select-all">全选</label><span id="matches"></span></div>
+        <div id="rows"></div>
+      </section>
+    </main>
+    <footer id="batch" hidden>
+      <p id="selection" class="number"></p>
+      <label><input type="checkbox" id="include" checked>同时处理关联子智能体会话</label>
+      <div id="batch-skips"></div>
+      <div class="actions"><button id="bulk-archive">批量归档</button><button id="bulk-restore">批量恢复</button><button id="bulk-delete" class="danger-text">批量删除</button></div>
+    </footer>
+    <aside id="feedback" hidden aria-label="操作反馈">
+      <div class="between"><span id="message" role="status"></span><button id="undo" hidden>撤销</button><button id="dismiss" aria-label="关闭反馈">×</button></div>
+      <div id="result-details"></div>
+    </aside>
+  </div>
+  <div id="progress" role="status" hidden></div>
+  <dialog id="confirm" aria-labelledby="confirm-title">
+    <h2 id="confirm-title">永久删除会话？</h2><p class="muted">删除后无法恢复。</p>
+    <dl class="metrics preview"><div><dt>主会话</dt><dd id="confirm-mains"></dd></div><div><dt>子智能体</dt><dd id="confirm-agents"></dd></div><div><dt>预计释放</dt><dd id="confirm-bytes"></dd></div></dl>
+    <label><input id="confirm-include" type="checkbox" checked>同时删除关联子智能体会话</label>
+    <p id="cascade-note" hidden></p><div id="confirm-skips"></div>
+    <div class="actions"><button id="cancel" autofocus>取消</button><button class="danger" id="commit">永久删除</button></div>
+  </dialog>
+</body>
+</html>
