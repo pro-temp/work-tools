@@ -4,6 +4,8 @@
 
 - 先明确交互是否阻止用户操作页面。模态弹窗需要焦点进入、合理的初始焦点、关闭后的返回位置和背景交互限制；菜单、提示和非模态面板不能直接套用模态行为。破坏性确认的初始焦点落在安全操作。
 - 使用现有组件时，先查其已实现的焦点、Esc 与滚动锁行为。
+- 模态弹窗提供可见且能用 Tab 到达的关闭或取消按钮，不只靠 Esc 或点击遮罩；优先复用现有组件提供的关闭控件。
+- 非模态弹层、固定表头或工具栏不能完全遮住获得键盘焦点的控件。用 Tab / Shift+Tab 在实际宿主和窄视口验证，包括 Wujie 内的滚动容器；必要时调整弹层位置或滚动留白。
 - 自行采用原生 `dialog.showModal()` 时，复用浏览器的模态语义与焦点机制，不重复设置 `role="dialog"`、`aria-modal` 或手写焦点圈定。给弹窗提供可访问名称，并验证实际关闭与焦点恢复。
 - 原生模态按 Esc 时先触发 `cancel` 再关闭。未保存修改在 `cancel` 中拦截并显示可见原因，用 `aria-describedby` 关联到获得焦点的控件；弹窗打开后没有新的用户激活时，再次 Esc 的 `preventDefault()` 可能无效，因此 `close` 处理不能直接丢弃未保存数据。`closedby` 只是渐进增强：缺失支持时 `none` 挡不住 Esc，`any` 也没有点击外部关闭。在 `close` 事件中读取 `returnValue` 后将其重置为 `''`：Esc 关闭不写入新值，旧值可能残留。
 - `showModal()` 只让背景不可交互，不阻止背景滚动。不要为此给 `html` / `body` 加 `overflow: hidden` 或 `position: fixed`，这会去掉滚动条引起横移并可能破坏 sticky；渐进增强用 `dialog:modal { overscroll-behavior: contain }` 加 `dialog::backdrop { overflow: hidden; overscroll-behavior: contain }`，缺少后者时在遮罩上滚轮仍会滚动页面。

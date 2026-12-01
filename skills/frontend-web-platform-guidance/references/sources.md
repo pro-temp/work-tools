@@ -2,6 +2,8 @@
 
 本地指南于 2026-11-12 整理，2026-11-18 已核对至 [GoogleChrome/modern-web-guidance v1.0.1](https://github.com/GoogleChrome/modern-web-guidance/commit/64a6d708f5a43f2cd3fde5d4d7db3905ba1bdf65)。来源为该项目及其贡献者，不代表上游对本地适配版的审核或背书。
 
+2026-12-01 参照 [Chrome v1.0.2 弹层指引](https://github.com/GoogleChrome/modern-web-guidance/blob/v1.0.2/skills/modern-web-guidance/guides/ui-components/dialog.md) 补充非模态弹层遮挡焦点的检查，并按 [WCAG 2.4.11](https://www.w3.org/WAI/WCAG22/Understanding/focus-not-obscured-minimum.html) 和 [WAI-ARIA 模态弹窗模式](https://www.w3.org/WAI/ARIA/apg/patterns/dialog-modal/) 补充固定区遮挡与可见的键盘可达关闭控件。仅合入这两项，不代表整体采用 v1.0.2。
+
 ## 选取的上游指南
 
 - [CSS Layouts and Responsive Design](https://github.com/GoogleChrome/modern-web-guidance/blob/main/skills/modern-web-guidance/guides/css/css-layout.md)：布局选择、尺寸收缩与交互顺序。
