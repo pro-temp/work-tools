@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -26,6 +26,129 @@ function fixture(t) {
   const discover = () => discoverRuns(root).runs[0];
   return { root, run, write, discover };
 }
+
+function writeSubtask(dir, batchId, subtaskId, conversationId) {
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'exec.status.json'), JSON.stringify({
+    state: 'finished', started_at: '2026-01-01T00:00:00Z', run_dir: dir,
+    batch_id: batchId, subtask_id: subtaskId, conversation_id: conversationId,
+  }));
+}
+
+const review = { round: 1, reviewer: 'audit', snapshot_id: 'merged', verdict: 'pass', summary: 'verified', findings: [] };
+
+function writeGate(dir, fields = {}) {
+  mkdirSync(dir, { recursive: true });
+  const state = { schema_version: 1, batch_id: 'release', snapshot_id: 'merged', gate_locked: true,
+    final_status: 'passed', third_party_reviews: [review], updated_at: '2026-01-02T00:00:00Z', ...fields };
+  writeFileSync(join(dir, 'gate-state.json'), JSON.stringify(state));
+  return state;
+}
+
+test('sibling subtasks share a late batch gate, including Raw files, signatures and detail ETags', async (t) => {
+  const f = fixture(t);
+  const second = join(f.root, 'B');
+  writeSubtask(f.run, 'release', 'A');
+  writeSubtask(second, 'release', 'B');
+  writeFileSync(join(f.root, 'codex-loop', 'runs.json'), JSON.stringify([{ run_dir: f.run }, { run_dir: second }]));
+  const initial = discoverRuns(f.root).runs;
+  assert.equal(initial.length, 2);
+  assert.ok(initial.every((r) => r.gate === null));
+  const before = await readRunDetail(initial[0]);
+
+  const dir = join(f.root, 'joint review');
+  const state = writeGate(dir);
+  const receipt = 'third-party-review-1.json';
+  const log = 'third-party-review-1.log';
+  writeFileSync(join(dir, receipt), JSON.stringify(review));
+  writeFileSync(join(dir, log), 'review log');
+  for (const entry of initial) {
+    assert.deepEqual(JSON.parse((await readRawFile(entry, '', 'gate')).content), state);
+    assert.deepEqual(JSON.parse((await readRawFile(entry, receipt, 'third_party_review')).content), review);
+    assert.equal((await readRawFile(entry, log, 'third_party_log')).content, 'review log');
+    assert.equal(existsSync(join(entry.runDir, 'gate-state.json')), false);
+  }
+  let detail = await readRunDetail(initial[0], before.etag);
+  assert.equal(detail.unchanged, false);
+  assert.equal(detail.run.gate.third_party_reviews[0].rawFile, receipt);
+  assert.equal(detail.run.gate.third_party_reviews[0].logFile, log);
+  const { runs } = discoverRuns(f.root);
+  assert.equal(runs.length, 2);
+  for (const entry of runs) {
+    assert.equal(entry.gate.final_status, 'passed');
+    assert.equal(entry.gate.snapshot_id, 'merged');
+    assert.equal(entry.gateDir, dir);
+    assert.equal(entry.gateSignature, detail.run.gateSignature);
+  }
+  assert.equal((await readRunDetail(initial[0], detail.etag)).unchanged, true);
+  for (const [name, content] of [
+    ['gate-state.json', JSON.stringify({ ...state, final_reason: 'joint verification' })],
+    [receipt, JSON.stringify({ ...review, summary: 'review update' })],
+    [log, 'updated review log'],
+  ]) {
+    writeFileSync(join(dir, name), content);
+    const updated = await readRunDetail(initial[0], detail.etag);
+    assert.notEqual(updated.etag, detail.etag, name);
+    assert.notEqual(updated.run.gateSignature, detail.run.gateSignature, name);
+    assert.ok(discoverRuns(f.root).runs.every((r) => r.gateSignature === updated.run.gateSignature));
+    detail = updated;
+  }
+  for (const [kind, name] of [['gate', '../gate-state.json'], ['third_party_review', '../' + receipt],
+    ['third_party_log', '..\\' + log], ['third_party_log', join(dir, log)]]) {
+    assert.equal((await readRawFile(initial[0], name, kind)).error, 'file-not-found');
+  }
+});
+
+test('only an exact batch and an empty local placeholder permit inheritance', async (t) => {
+  const f = fixture(t);
+  writeSubtask(f.run, 'release', 'A');
+  const otherRun = join(f.root, 'unindexed subtask');
+  writeSubtask(otherRun, 'release', 'B');
+  writeGate(otherRun);
+  const placeholder = { snapshot_id: null, final_status: 'pending_score', gate_locked: false, third_party_reviews: [] };
+  const shared = join(f.root, 'batch');
+  writeGate(shared, { batch_id: 'Release' });
+  assert.equal(f.discover().gate, null);
+  f.write('gate-state.json', { schema_version: 1, ...placeholder });
+  const entry = f.discover();
+  assert.equal(entry.gate.final_status, 'pending_score');
+  assert.equal(entry.gateDir, f.run);
+
+  writeGate(shared);
+  assert.equal((await readRunDetail(entry)).run.gate.final_status, 'passed');
+  assert.equal(f.discover().gateDir, shared);
+  assert.equal(JSON.parse((await readRawFile(entry, 'gate-state.json', 'gate')).content).snapshot_id, 'merged');
+  for (const fields of [{ snapshot_id: 'local' }, { final_status: 'closed_by_user' }, { third_party_reviews: [review] }]) {
+    const local = writeGate(f.run, { ...placeholder, ...fields });
+    assert.equal(f.discover().gateDir, f.run);
+    assert.equal((await readRunDetail(entry)).run.gateDir, f.run);
+    assert.deepEqual(JSON.parse((await readRawFile(entry, '', 'gate')).content), local);
+  }
+  rmSync(join(f.run, 'gate-state.json'));
+  writeSubtask(f.run, null, 'A');
+  assert.equal(f.discover().gate, null);
+});
+
+test('batch gate selection prefers the run parent, then the conversation, then latest ledger updated_at', async (t) => {
+  const f = fixture(t);
+  const conv = '00000000-0000-4000-8000-000000000001';
+  const otherConv = '00000000-0000-4000-8000-000000000002';
+  writeSubtask(f.run, 'release', 'A', conv);
+  const tempGate = join(f.root, 'codex-loop', 'temp review');
+  writeGate(tempGate);
+  const entry = f.discover();
+  assert.equal(entry.gateDir, tempGate);
+
+  writeGate(join(f.root, 'brain', otherConv, 'scratch', 'other'), { updated_at: '2026-03-01T00:00:00Z' });
+  const scratch = join(f.root, 'brain', conv, 'scratch', 'group');
+  const newest = join(scratch, 'new');
+  writeGate(newest, { updated_at: '2026-02-01T00:00:00Z' });
+  writeGate(join(scratch, 'old'));
+  assert.equal((await readRunDetail(entry)).run.gateDir, newest);
+  writeGate(f.root);
+  assert.equal(f.discover().gateDir, f.root);
+  assert.equal((await readRunDetail(entry)).run.gateDir, f.root);
+});
 
 test('legacy run, missing gate and missing review_responses still render from the original handoff', async (t) => {
   const f = fixture(t);
@@ -103,16 +226,24 @@ test('a pruned status with an archived rollout keeps remaining gate artifacts in
   const rollout = join(sessions, 'rollout-archive-' + sid + '.jsonl');
   writeFileSync(rollout, JSON.stringify({ type: 'event_msg', timestamp: '2026-01-01T00:00:00Z', payload: { type: 'task_started', turn_id: 'one' } }) + '\n');
   rmSync(join(f.run, 'exec.status.json'));
-  writeFileSync(join(f.root, 'codex-loop', 'runs.json'), JSON.stringify([{ run_dir: f.run, session_id: sid, native_session: rollout }]));
+  writeFileSync(join(f.root, 'codex-loop', 'runs.json'), JSON.stringify([{ run_dir: f.run, batch_id: 'release', session_id: sid, native_session: rollout }]));
   const entry = f.discover();
   assert.equal(entry.rolloutOnly, true);
   const legacy = await readRunDetail(entry);
   assert.equal(legacy.run.gate, null);
-  f.write('gate-state.json', { schema_version: 1, third_party_reviews: [], final_status: 'skipped_unconfigured', gate_locked: false });
-  const updated = await readRunDetail(entry, legacy.etag);
+  const shared = join(f.root, 'joint review');
+  writeGate(shared);
+  const inherited = await readRunDetail(entry, legacy.etag);
+  assert.equal(inherited.run.gateDir, shared);
+  assert.equal(JSON.parse((await readRawFile(entry, '', 'gate')).content).snapshot_id, 'merged');
+  f.write('gate-state.json', { schema_version: 1, batch_id: 'release', third_party_reviews: [], final_status: 'skipped_unconfigured', gate_locked: false });
+  const updated = await readRunDetail(entry, inherited.etag);
   assert.equal(updated.run.gate.final_status, 'skipped_unconfigured');
   assert.equal(f.discover().gate.final_status, 'skipped_unconfigured');
   assert.equal((await readRawFile(entry, '', 'gate')).filename, 'gate-state.json');
+  rmSync(join(shared, 'gate-state.json'));
+  writeSubtask(join(f.root, 'codex-loop', 'B'), 'release', 'B');
+  assert.equal(discoverRuns(f.root).runs.find((r) => r.subtaskId === 'B').gate, null);
 });
 
 test('timed-out DSH NDJSON raw_output is decoded into readable thinking/usage without JSON-line gibberish', async (t) => {

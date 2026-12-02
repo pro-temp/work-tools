@@ -796,6 +796,7 @@
   function renderGate(run) {
     const g = run.gate;
     if (!g) return '';
+    const title = run.gateDir === run.runDir ? '整单独立审查' : `批次独立审查 · ${esc(run.batchId)}`;
     const raw = (kind, file, text) => `<button type="button" class="btn xs" data-run-id="${esc(run.id)}" data-raw-turn="${esc(file)}" data-raw-kind="${kind}">${text}</button>`;
     const scores = [['规模', g.volume, 3], ['范围', g.scope, 3], ['风险', g.risk, 4], ['总分', g.total_score, 10]]
       .filter(([, score]) => score != null).map(([label, score, max]) => `<span>${label} <b>${esc(score)} / ${max}</b></span>`).join('');
@@ -814,7 +815,7 @@
     const verdictMeta = (v) => (Object.hasOwn(verdictMap, v) ? verdictMap[v] : [v || '未知', 'warn']);
     const showTopReason = g.final_reason && (!latestReview || g.final_reason !== latestReview.summary);
     return `<details class="block gate-detail" data-key="${esc(key)}"${openAttr(key, ['blocked', 'inconclusive', 'needs_user'].includes(g.final_status))}>
-      <summary><span class="summary-label">整单独立审查${g.reviewer?.display_name ? ` · ${esc(g.reviewer.display_name)}` : ''}</span>${summaryModelBadge ? `<span class="summary-meta">${summaryModelBadge}</span>` : ''}</summary>
+      <summary><span class="summary-label">${title}${g.reviewer?.display_name ? ` · ${esc(g.reviewer.display_name)}` : ''}</span>${summaryModelBadge ? `<span class="summary-meta">${summaryModelBadge}</span>` : ''}</summary>
       <div class="handoff-body">
         ${scores ? `<div class="gate-scores">${scores}</div>` : ''}
         ${g.snapshot_id ? `<div class="gate-snapshot">snapshot_id <code>${esc(g.snapshot_id)}</code></div>` : ''}

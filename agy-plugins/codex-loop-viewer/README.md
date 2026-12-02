@@ -52,6 +52,7 @@ Antigravity 右侧辅助栏插件，用于在 Antigravity 内部实时、原样�
 
 ## 与 `codex-loop` Skill 配合说明
 
+- 多 worktree 子单可共享一次独立审查。在子单目录旁或扫描范围内的 scratch、临时目录中，用派单时的 `-BatchId` 初始化共享门禁。列表、详情和 Raw 原文均从生效的门禁目录读取。子单已有实际记录时优先展示本地门禁，只有无快照且无审查轮次的 `pending_score` 占位会让位给匹配的批次门禁。
 - **不升级旧版 `codex-loop` 也能直接用**：插件会自动扫描 `~/.gemini/antigravity/brain/*/scratch/` 与 `%TEMP%\codex-loop` 下已有的派单日志，并从 Codex 原生 `rollout-*.jsonl(.zst)` 回退还原历史任务书与对话。
 - **配合最新版 `run-codex.ps1` 体验更佳**：最新版脚本额外提供每轮不可变 `<turn>.prompt.txt` 落盘、原子写 `status.json`、按对话 ID 精准关联的 200 条上限索引 `runs.json` 以及默认临时目录自动清理（14 天 / 50 条上限）。
 

@@ -1,10 +1,16 @@
 # 第三方独立审查门禁
 
-主控负责这道交付门禁。实现闭环、反向审查后实际改过代码的闭环，在双方同意当前版本并通过验收命令后进入。纯计划、只读审查和配置管理直接交付。多 worktree 在主仓留好集成前基线，顺序集成并联合验证，在主仓用同一个 RunDir 和 `-MultiWorktree` 评一次。
+主控负责这道交付门禁。实现闭环、反向审查后实际改过代码的闭环，在双方同意当前版本并通过验收命令后进入。纯计划、只读审查和配置管理直接交付。
+
+多 worktree 的每个子单使用独立 RunDir，派单时传入同一 `-BatchId <批次ID>`。在子单目录旁另建共享门禁目录（如 `batch-*`），下文的 `$run` 在联合审查中始终指向该目录，`$work` 指向主仓。集成前记录主仓基线，集成并联合验证后用 `-MultiWorktree` 统一评一次。Viewer 按批次 ID 读取共享目录中的账本、回执和日志。
 
 ## 配置与零开销短路
 
-第一条命令是 `gate-codex-loop.ps1 -Action check-config -RunDir $run`。`should_skip: true` 时账本记录 `skipped_unconfigured`，不生成补丁、不启动评分子代理或审查器。未传 RunDir 时只查询。禁用 risk_gate 同样免审，具体原因保存在 final_reason。默认审查者启用时优先使用，否则选择配置中的第一个启用者。已锁定的门禁继续锁定，修改配置不能免除本单复审。
+只读查询用 `gate-codex-loop.ps1 -Action check-config`，省略 `-RunDir`。多 worktree 时不要先对子单目录执行带 `-RunDir` 的查询，这会在启用审查时留下无快照的 `pending_score` 占位。
+
+单任务用 `gate-codex-loop.ps1 -Action check-config -RunDir $run` 初始化账本。联合门禁用 `gate-codex-loop.ps1 -Action check-config -RunDir $run -BatchId $batchId`。账本保存去除首尾空白的 `batch_id`，后续命令可省略该参数，显式传入另一非空 ID 会报错。子单派单时也使用去除首尾空白的 ID，Viewer 按原值区分大小写匹配。
+
+`should_skip: true` 时账本记录 `skipped_unconfigured`，跳过补丁、评分与审查。禁用 risk_gate 同样免审，具体原因保存在 final_reason。默认审查者启用时优先使用，否则选择配置中的第一个启用者。已锁定的门禁继续锁定，修改配置不能免除本单复审。
 
 管理命令读取 `CODEX_LOOP_CONFIG` 指定的文件，默认 `~/.config/codex-loop/config.json`，UTF-8 JSON、临时文件同目录 rename。文件缺失表示未配置，损坏或结构非法会报告错误。配置示例：
 
@@ -60,11 +66,12 @@ CLI 设置 command、args_template 与 prompt_delivery，可选 model、effort�
 
 ## 导出快照与独立评分
 
-普通派单的 `-CaptureBaseline` 在首轮保留原始 Git 字节。多 worktree 的子单共用主仓基线时，在子单均通过、主仓集成之前，先 check-config。启用独审时对主仓执行 `gate-codex-loop.ps1 -Action capture-baseline -WorkDir $work -RunDir $run`。集成后使用同一目录导出快照。该命令也可在主控自己改代码前单独使用。已完整记录的基线会保留。
+普通派单的 `-CaptureBaseline` 在首轮保留原始 Git 字节。多 worktree 的子单均通过后，在主仓集成前初始化共享门禁。启用独审时执行 `gate-codex-loop.ps1 -Action capture-baseline -WorkDir $work -RunDir $run -BatchId $batchId`。该命令也可在主控自己改代码前单独使用。已完整记录的基线会保留。
+
+下面的命令为集成后的主仓拍快照并评分。单任务快照只需 `-WorkDir $work -RunDir $run`。
 
 ```powershell
-$s = ./gate-codex-loop.ps1 -Action snapshot -WorkDir $work -RunDir $run | ConvertFrom-Json
-# 多 worktree 集成时给 snapshot 加 -MultiWorktree
+$s = ./gate-codex-loop.ps1 -Action snapshot -WorkDir $work -RunDir $run -BatchId $batchId -MultiWorktree | ConvertFrom-Json
 $a = '{"scope":2,"risk":3,"confidence":"high","inconclusive":false,"rationale":"库存写入和调用方均受影响","watch_points":["并发扣减"],"high_risk_path_evidence":"src/order.ts:42 调用库存扣减写入口"}'
 ./gate-codex-loop.ps1 -Action record-score -RunDir $run -SnapshotId $s.snapshot_id -AssessmentJson $a
 ```

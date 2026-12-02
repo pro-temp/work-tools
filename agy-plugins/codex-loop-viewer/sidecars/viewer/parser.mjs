@@ -41,6 +41,7 @@ const eventsStreamCache = new Map(); // path -> { offset, size, mtimeMs, partial
 const rolloutCache = new Map(); // path -> { stamp, parsed }
 const rolloutPathIndexCache = new Map(); // sid -> { path, checkedAt }
 const runRegistry = new Map(); // runId -> discovered entry
+const BATCH_GATE_SEARCH = Symbol('batch gate search'); // keep discovery roots off the wire
 
 function setBounded(map, key, value, maxEntries) {
   if (map.has(key)) map.delete(key);
@@ -302,24 +303,38 @@ function listStatusFilesInDir(dir) {
   return out;
 }
 
-function scanScratchForRunDirs(scratchDir, maxDepth = 2) {
-  const found = [];
-  function walk(dir, depth) {
+const isStatusFile = (entry) => entry.isFile() && entry.name.endsWith('.status.json');
+
+function scanRunRoots(appDataDir, conversationId, addRun) {
+  const gateDirs = new Set();
+  function scan(dir, depth, seedMeta) {
     const entries = safeReaddir(dir);
-    let hasStatus = false;
-    const subdirs = [];
-    for (const e of entries) {
-      if (e.isFile() && e.name.endsWith('.status.json')) {
-        hasStatus = true;
-      } else if (e.isDirectory() && depth < maxDepth) {
-        subdirs.push(join(dir, e.name));
+    if (entries.some(isStatusFile)) addRun?.(dir, seedMeta);
+    else if (entries.some((e) => e.isFile() && e.name === 'gate-state.json')) gateDirs.add(dir);
+    if (depth > 0) {
+      for (const e of entries) {
+        if (e.isDirectory()) scan(join(dir, e.name), depth - 1, seedMeta);
       }
     }
-    if (hasStatus) found.push(dir);
-    for (const sub of subdirs) walk(sub, depth + 1);
   }
-  if (statInfo(scratchDir)?.isDir) walk(scratchDir, 0);
-  return found;
+
+  const brainDir = join(appDataDir, 'brain');
+  if (UUID_RE.test(conversationId)) {
+    scan(join(brainDir, conversationId, 'scratch'), 2, { conversation_id: conversationId });
+  }
+  const convDirs = [];
+  for (const e of safeReaddir(brainDir)) {
+    if (!e.isDirectory() || !UUID_RE.test(e.name) || e.name.toLowerCase() === conversationId.toLowerCase()) continue;
+    const dir = join(brainDir, e.name, 'scratch');
+    const st = statInfo(dir);
+    if (st?.isDir) convDirs.push({ dir, id: e.name, mtimeMs: st.mtimeMs });
+  }
+  convDirs.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  for (const { dir, id } of convDirs.slice(0, MAX_BRAIN_CONVERSATIONS_SCAN)) {
+    scan(dir, 2, { conversation_id: id });
+  }
+  scan(join(tmpdir(), 'codex-loop'), 1, null);
+  return gateDirs;
 }
 
 function inferConversationFromRunDir(runDir, appDataDir) {
@@ -439,20 +454,83 @@ function readStatusRecordsInDir(dir) {
   return records;
 }
 
-function gateManifest(runDir) {
+function indexBatchGates(search, scannedDirs, parents = search.parents) {
+  const dirs = new Set(scannedDirs);
+  for (const parent of parents) {
+    dirs.add(parent);
+    for (const e of safeReaddir(parent)) {
+      if (e.isDirectory()) dirs.add(join(parent, e.name));
+    }
+  }
+
+  const byBatch = new Map();
+  for (const dir of dirs) {
+    if (search.runDirs.has(normPath(dir))) continue;
+    const path = resolveContainedFile(dir, join(dir, 'gate-state.json'));
+    if (!path) continue;
+    const state = readCachedJson(path);
+    if (typeof state?.batch_id !== 'string' || !state.batch_id.trim()) continue;
+    // A sibling outside the scratch/temp scan can itself be another subtask.
+    if (!scannedDirs.has(dir) && safeReaddir(dir).some(isStatusFile)) continue;
+    if (!byBatch.has(state.batch_id)) byBatch.set(state.batch_id, []);
+    byBatch.get(state.batch_id).push({
+      dir, conversationId: inferConversationFromRunDir(dir, search.appDataDir),
+      updatedMs: Date.parse(state.updated_at) || 0,
+    });
+  }
+  return byBatch;
+}
+
+function resolveGateDir(entry, batchGates) {
+  if (!entry.batchId) return entry.runDir;
+  const local = resolveContainedFile(entry.runDir, join(entry.runDir, 'gate-state.json'));
+  if (local) {
+    const state = readCachedJson(local);
+    const placeholder = state?.snapshot_id === null && state.final_status === 'pending_score'
+      && Array.isArray(state.third_party_reviews) && state.third_party_reviews.length === 0;
+    if (!placeholder) return entry.runDir;
+  }
+
+  const parentDir = dirname(entry.runDir);
+  if (!batchGates) {
+    // A matching neighbor outranks every remote gate. Check it before walking other conversations on a detail/Raw poll.
+    const search = entry[BATCH_GATE_SEARCH];
+    batchGates = indexBatchGates(search, new Set(), [parentDir]);
+    if (!batchGates.has(entry.batchId)) {
+      batchGates = indexBatchGates(search, scanRunRoots(search.appDataDir, search.conversationId));
+    }
+  }
+  const matches = batchGates.get(entry.batchId);
+  if (!matches) return entry.runDir;
+  const parent = normPath(parentDir);
+  let best;
+  let bestRank = -1;
+  for (const gate of matches) {
+    const nearby = normPath(gate.dir) === parent || normPath(dirname(gate.dir)) === parent;
+    const sameConversation = gate.conversationId && gate.conversationId.toLowerCase() === entry.conversationId?.toLowerCase();
+    const rank = (nearby ? 2 : 0) + (sameConversation ? 1 : 0);
+    if (rank > bestRank || (rank === bestRank && gate.updatedMs > best.updatedMs)) {
+      best = gate;
+      bestRank = rank;
+    }
+  }
+  return best.dir;
+}
+
+function gateManifest(gateDir) {
   const names = [
     'gate-state.json',
-    ...safeReaddir(runDir).map((e) => e.name).filter((n) => REVIEW_FILE_RE.test(n) || REVIEW_LOG_RE.test(n)).sort(),
+    ...safeReaddir(gateDir).map((e) => e.name).filter((n) => REVIEW_FILE_RE.test(n) || REVIEW_LOG_RE.test(n)).sort(),
   ];
   const files = new Map();
   const stamps = [];
   let updatedMs = 0;
   for (const name of names) {
-    const path = resolveContainedFile(runDir, join(runDir, name));
+    const path = resolveContainedFile(gateDir, join(gateDir, name));
     const stat = statInfo(path);
     if (!stat) continue;
     files.set(name, path);
-    stamps.push(`${name}:${stat.mtimeMs}:${stat.size}`);
+    stamps.push(`${path}:${stat.mtimeMs}:${stat.size}`);
     updatedMs = Math.max(updatedMs, stat.mtimeMs);
   }
   return { files, signature: stamps.join('|'), updatedMs };
@@ -634,19 +712,15 @@ function pickDefinedField(key, ...objs) {
 }
 
   const startedAt = first.started_at || new Date(statuses[0].file.mtimeMs).toISOString();
-  const gateFiles = gateManifest(runDir);
   const updatedMs = Math.max(
     Date.parse(latest.finished_at || '') || 0,
     Date.parse(latest.started_at || '') || 0,
     latestFile.mtimeMs,
-    gateFiles.updatedMs,
   );
   const updatedAt = new Date(updatedMs).toISOString();
 
   return {
     id: makeRunId(`dir:${normPath(runDir)}`),
-    gate: gateSummary(gateFiles),
-    gateSignature: gateFiles.signature,
     runDir,
     workDir,
     worktreePath: pickDefinedField('worktree_path', latest, first, seedMeta),
@@ -692,44 +766,10 @@ export function discoverRuns(appDataDir, conversationId = '', workspacesInput = 
     }
   }
 
-  const brainDir = join(appDataDir, 'brain');
-  if (UUID_RE.test(conversationId)) {
-    const convScratch = join(brainDir, conversationId, 'scratch');
-    for (const dir of scanScratchForRunDirs(convScratch, 2)) {
-      const k = normPath(dir);
-      if (!candidates.has(k)) candidates.set(k, { runDir: dir, seedMeta: { conversation_id: conversationId } });
-    }
-  }
-
-  if (statInfo(brainDir)?.isDir) {
-    const convDirs = [];
-    for (const e of safeReaddir(brainDir)) {
-      if (!e.isDirectory() || !UUID_RE.test(e.name)) continue;
-      if (e.name.toLowerCase() === conversationId.toLowerCase()) continue;
-      const scratchPath = join(brainDir, e.name, 'scratch');
-      const st = statInfo(scratchPath);
-      if (st?.isDir) convDirs.push({ convId: e.name, scratchPath, mtimeMs: st.mtimeMs });
-    }
-    convDirs.sort((a, b) => b.mtimeMs - a.mtimeMs);
-    for (const c of convDirs.slice(0, MAX_BRAIN_CONVERSATIONS_SCAN)) {
-      for (const dir of scanScratchForRunDirs(c.scratchPath, 2)) {
-        const k = normPath(dir);
-        if (!candidates.has(k)) candidates.set(k, { runDir: dir, seedMeta: { conversation_id: c.convId } });
-      }
-    }
-  }
-
-  const tempRoot = join(tmpdir(), 'codex-loop');
-  if (statInfo(tempRoot)?.isDir) {
-    for (const e of safeReaddir(tempRoot)) {
-      if (!e.isDirectory()) continue;
-      const dir = join(tempRoot, e.name);
-      const k = normPath(dir);
-      if (!candidates.has(k) && listStatusFilesInDir(dir).length > 0) {
-        candidates.set(k, { runDir: dir, seedMeta: null });
-      }
-    }
-  }
+  const scannedGateDirs = scanRunRoots(appDataDir, conversationId, (dir, seedMeta) => {
+    const key = normPath(dir);
+    if (!candidates.has(key)) candidates.set(key, { runDir: dir, seedMeta });
+  });
 
   const runs = [];
   const seenSessions = new Set();
@@ -765,11 +805,8 @@ export function discoverRuns(appDataDir, conversationId = '', workspacesInput = 
 
     const latest = confirmedSessions[confirmedSessions.length - 1];
     const st = statInfo(latest.nativeSession);
-    const gateFiles = gateManifest(seed.run_dir);
     runs.push({
       id: makeRunId(`rollout:${normPath(seed.run_dir || latest.nativeSession)}`),
-      gate: gateSummary(gateFiles),
-      gateSignature: gateFiles.signature,
       runDir: seed.run_dir,
       workDir: seed.work_dir || '',
       worktreePath: seed.worktree_path || null,
@@ -795,7 +832,17 @@ export function discoverRuns(appDataDir, conversationId = '', workspacesInput = 
     });
   }
 
+  const parents = new Set(runs.filter((r) => r.batchId).map((r) => dirname(r.runDir)));
+  const search = { appDataDir, conversationId, parents,
+    runDirs: new Set([...candidates.keys(), ...rolloutOnlySeeds.map((s) => normPath(s.run_dir))]) };
+  const batchGates = parents.size ? indexBatchGates(search, scannedGateDirs) : null;
   for (const r of runs) {
+    if (r.batchId) r[BATCH_GATE_SEARCH] = search;
+    r.gateDir = resolveGateDir(r, batchGates);
+    const gateFiles = gateManifest(r.gateDir);
+    r.gate = gateSummary(gateFiles);
+    r.gateSignature = gateFiles.signature;
+    if (gateFiles.updatedMs > (Date.parse(r.updatedAt) || 0)) r.updatedAt = new Date(gateFiles.updatedMs).toISOString();
     if (conversationId && r.conversationId && r.conversationId.toLowerCase() === conversationId.toLowerCase()) {
       r.scope = 'conversation';
     } else if (pathMatchesAnyWorkspace(r.workDir, workspacePaths)) {
@@ -1369,7 +1416,8 @@ function buildManifestAndEtag(turnManifests, extraParts = []) {
 
 export async function readRunDetail(entry, clientEtag = '') {
   if (!entry) return { error: 'not-found' };
-  const gateFiles = gateManifest(entry.runDir);
+  const gateDir = resolveGateDir(entry);
+  const gateFiles = gateManifest(gateDir);
 
   if (entry.rolloutOnly) {
     const sessions = entry.confirmedSessions || [];
@@ -1438,6 +1486,7 @@ export async function readRunDetail(entry, clientEtag = '') {
       etag,
       run: {
         ...entry,
+        gateDir,
         gate: gateSummary(gateFiles, true),
         gateSignature: gateFiles.signature,
         ...runSettingsMeta(turns, runningTurn),
@@ -1674,6 +1723,7 @@ export async function readRunDetail(entry, clientEtag = '') {
 
   const runMeta = {
     ...entry,
+    gateDir,
     gate: gateSummary(gateFiles, true),
     gateSignature: gateFiles.signature,
     ...runSettingsMeta(turns, runningTurn),
@@ -1786,14 +1836,15 @@ export async function readRawFile(entry, turnId, kind, offset = 0, limit = DEFAU
   if (!allowedKinds.has(kind)) return { error: 'invalid-kind' };
 
   if (kind === 'gate' || kind === 'third_party_review' || kind === 'third_party_log') {
-    const filename = kind === 'gate' ? 'gate-state.json' : turnId;
+    const filename = kind === 'gate' ? (turnId || 'gate-state.json') : turnId;
     const valid = kind === 'gate'
       ? filename === 'gate-state.json'
       : kind === 'third_party_review'
         ? typeof filename === 'string' && REVIEW_FILE_RE.test(filename)
         : typeof filename === 'string' && REVIEW_LOG_RE.test(filename);
     if (!valid) return { error: 'file-not-found' };
-    const path = resolveContainedFile(entry.runDir, join(entry.runDir, filename));
+    const gateDir = resolveGateDir(entry);
+    const path = resolveContainedFile(gateDir, join(gateDir, filename));
     if (!path) return { error: 'file-not-found' };
     const range = await readTextRange(path, offset, limit);
     return range ? { filename, path, kind, ...range } : { error: 'file-not-found' };

@@ -4,6 +4,7 @@ param(
     [Parameter(Mandatory)][ValidateSet('check-config', 'capture-baseline', 'snapshot', 'record-score', 'record-review', 'finalize', 'close-by-user')]
     [string]$Action,
     [string]$RunDir,
+    [string]$BatchId,
     [string]$WorkDir,
     [switch]$MultiWorktree,
     [string]$SnapshotId,
@@ -15,7 +16,7 @@ param(
     [string]$Reason
 )
 $ErrorActionPreference = 'Stop'
-$payload = @{ runDir = $RunDir; workDir = $WorkDir; multiWorktree = [bool]$MultiWorktree; snapshotId = $SnapshotId; reason = $Reason }
+$payload = @{ runDir = $RunDir; batchId = $BatchId; workDir = $WorkDir; multiWorktree = [bool]$MultiWorktree; snapshotId = $SnapshotId; reason = $Reason }
 if ($Reviewer) { $payload.reviewer = $Reviewer }
 if ($Model) { $payload.model = $Model }
 if ($Effort) { $payload.effort = $Effort }

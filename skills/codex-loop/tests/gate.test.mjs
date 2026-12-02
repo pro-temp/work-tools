@@ -60,6 +60,51 @@ test('check-config refreshes DSH model and effort from whole configs and keeps t
   assert.deepEqual(readGate(f.runDir).assessment, score);
 });
 
+test('a shared multi-worktree ledger retains its batch through scoring, review and finalization', async (t) => {
+  const f = repo(t);
+  await configAction('set-reviewer', { reviewer: 'audit', settings: cli });
+  const batchId = 'batch-A';
+  const state = () => readGate(f.runDir);
+  await f.action('check-config', { batchId: '  batch-A  ' });
+  assert.equal(state().schema_version, 1);
+  assert.equal(state().batch_id, batchId);
+
+  const before = readFileSync(join(f.runDir, 'gate-state.json'), 'utf8');
+  for (const action of ['check-config', 'capture-baseline', 'snapshot', 'record-score', 'record-review', 'close-by-user', 'finalize']) {
+    await assert.rejects(f.action(action, { batchId: 'batch-a' }), /BatchId conflict.*batch-A.*batch-a/);
+  }
+  assert.equal(readFileSync(join(f.runDir, 'gate-state.json'), 'utf8'), before);
+  assert.deepEqual(readdirSync(f.runDir), ['gate-state.json']);
+
+  await f.action('capture-baseline', { batchId });
+  assert.equal(state().batch_id, batchId);
+  f.write('tracked', 'integrated worktrees\n');
+  const { snapshot_id, volume_metrics } = await f.action('snapshot', { multiWorktree: true });
+  assert.equal(volume_metrics.multi_worktree, true);
+  assert.equal(state().batch_id, batchId);
+  await f.action('record-score', { batchId, snapshotId: snapshot_id, assessment });
+  assert.equal(state().batch_id, batchId);
+  assert.equal((await f.action('record-review', { snapshotId: snapshot_id, review: pass })).verdict, 'pass');
+  assert.equal((await f.action('finalize', { batchId: '  ' })).final_status, 'passed');
+  assert.equal(state().batch_id, batchId);
+});
+
+test('capture-baseline can open a batch ledger and finalize can bind an existing v1 ledger', async (t) => {
+  const f = repo(t);
+  await f.action('capture-baseline', { batchId: 'first' });
+  assert.equal(readGate(f.runDir).batch_id, 'first');
+  await f.action('check-config');
+  assert.equal(readGate(f.runDir).batch_id, 'first');
+
+  const legacy = join(f.root, 'legacy');
+  const state = readGate(f.runDir);
+  delete state.batch_id;
+  mkdirSync(legacy);
+  writeFileSync(join(legacy, 'gate-state.json'), JSON.stringify(state));
+  assert.equal((await gateAction('finalize', { runDir: legacy, batchId: 'later' })).ok, true);
+  assert.equal(readGate(legacy).batch_id, 'later');
+});
+
 test('snapshot replays the staged then unstaged baseline, includes committed, staged, new and binary edits, leaves real index unchanged', (t) => {
   const f = repo(t);
   f.write('tracked', 'original staged\n');
@@ -124,6 +169,7 @@ test('first-round capture preserves binary baseline bytes and names each preexis
   mkdirSync(join(f.workDir, 'new folder'));
   f.write('new folder/existing', 'private');
   assert.equal((await f.action('capture-baseline')).preserved, false);
+  assert.equal(existsSync(join(f.runDir, 'gate-state.json')), false);
   f.write('new folder/later', 'this task\n');
   assert.equal((await f.action('capture-baseline')).preserved, true);
   const s = computeSnapshot(f.workDir, f.runDir);

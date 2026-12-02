@@ -23,9 +23,8 @@ export function saveGate(runDir, state) {
   writeJson(ledger(runDir), state);
 }
 
-function checkConfig(runDir) {
+function checkConfig(runDir, state, batchId = null) {
   const config = readConfig();
-  const state = runDir && readGate(runDir);
   if (state?.gate_locked) {
     const pinned = state.config_snapshot.reviewer;
     const current = config.third_party_reviewers.reviewers[pinned.id];
@@ -51,7 +50,7 @@ function checkConfig(runDir) {
     },
   };
   if (runDir) {
-    const next = state || { schema_version: 1, snapshot_id: null, volume_metrics: null, assessment: null,
+    const next = state || { schema_version: 1, batch_id: batchId, snapshot_id: null, volume_metrics: null, assessment: null,
       gate_locked: false, third_party_reviews: [], final_status: 'pending_score', final_reason: '' };
     if (skip || JSON.stringify(next.config_snapshot) !== JSON.stringify(config_snapshot)) {
       next.final_status = skip ? 'skipped_unconfigured' : 'pending_score';
@@ -186,20 +185,46 @@ function finalize(state, input) {
 }
 
 export async function gateAction(action, input) {
-  if (action === 'check-config' && !input.runDir) return checkConfig();
-  if (!input.runDir) throw new Error('RunDir is required');
-  return withGate(input.runDir, () => {
-    if (action === 'capture-baseline') return captureBaseline(input.workDir, input.runDir);
-    if (action === 'check-config') return checkConfig(input.runDir);
+  const { runDir } = input;
+  if (action === 'check-config' && !runDir) return checkConfig();
+  if (!runDir) throw new Error('RunDir is required');
+  return withGate(runDir, () => {
+    const batchId = input.batchId?.trim() || null;
+    // Dispatch also captures per-subtask baselines before any gate is opened.
+    if (action === 'capture-baseline' && !batchId) return captureBaseline(input.workDir, runDir);
+    let state;
+    try {
+      state = readGate(runDir);
+    } catch (error) {
+      if (action !== 'finalize') throw error;
+      return { ok: false, reason: 'Cannot verify final snapshot: ' + error.message };
+    }
+    if (batchId && state?.batch_id && state.batch_id !== batchId) {
+      throw new Error(`BatchId conflict: gate-state.json belongs to "${state.batch_id}", received "${batchId}"`);
+    }
+    const newBinding = state && batchId && !state.batch_id;
+    if (newBinding) state.batch_id = batchId;
+    if (action === 'capture-baseline') {
+      const result = captureBaseline(input.workDir, runDir);
+      if (!state) checkConfig(runDir, null, batchId);
+      else if (newBinding) saveGate(runDir, state);
+      return result;
+    }
+    if (action === 'check-config') {
+      const result = checkConfig(runDir, state, batchId);
+      if (newBinding && state.gate_locked) saveGate(runDir, state);
+      return result;
+    }
     if (action === 'finalize') {
       try {
-        const state = readGate(input.runDir);
-        return state ? finalize(state, input) : { ok: false, reason: 'Missing gate-state.json' };
+        if (!state) return { ok: false, reason: 'Missing gate-state.json' };
+        const result = finalize(state, input);
+        if (newBinding) saveGate(runDir, state);
+        return result;
       } catch (error) {
         return { ok: false, reason: 'Cannot verify final snapshot: ' + error.message };
       }
     }
-    const state = readGate(input.runDir);
     if (!state) throw new Error('Missing gate-state.json; run check-config first');
     switch (action) {
       case 'close-by-user':

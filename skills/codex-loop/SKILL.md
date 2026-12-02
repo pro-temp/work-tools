@@ -209,7 +209,9 @@ pwsh -NoProfile -File "<skill-dir>\scripts\run-codex.ps1" `
 
 ### 4.5 风险评分与第三方独立审查门禁
 
-闭环产生代码改动且主控与 Codex 均通过后，先运行 `gate-codex-loop.ps1 -Action check-config -RunDir $RunDir`。未启用审查者时直接记录免审，跳过 diff 导出、评分子代理与外部调用。多 worktree 在主仓集成验证通过后，基于主仓首轮基线用 `-MultiWorktree` 统一评一次。
+只读查询配置用 `gate-codex-loop.ps1 -Action check-config`，省略 `-RunDir`。单任务产生代码改动且双方通过后，用 `check-config -RunDir $RunDir` 建立门禁账本。未启用审查者时直接记录免审。
+
+多 worktree 的每个子单使用独立 RunDir 和相同批次 ID。切勿对子单目录执行带 `-RunDir` 的 `check-config` 预查，以免留下无快照的待评分占位。在主仓集成前，使用子单目录旁的共享门禁目录执行 `check-config -RunDir $batchRunDir -BatchId <批次ID>`，启用独审时在该目录保存主仓基线。集成并联合验证后，用 `snapshot -WorkDir $mainRepo -RunDir $batchRunDir -MultiWorktree` 统一评一次，后续记账与交付检查沿用共享目录。
 
 已有启用配置时导出净 diff。干净只读轻量子代理评范围和风险，脚本合计 10 分。达到阈值或触及实际高风险路径时锁定门禁；独立审查只做只读源码静态核验，不运行测试脚本。修复后用最新快照复审，交付前执行 `finalize -WorkDir`。证据不足、无法消解的边界争议、篡改或两轮独审后仍阻塞时交用户裁决。命令、模板及复审协议见 [third-party-gate.md](./references/third-party-gate.md)。
 
