@@ -103,6 +103,9 @@ html, body {
 }
 
 .run-select {
+  display: flex;
+  align-items: center;
+  gap: 5px;
   min-width: 0;
   width: 100%;
   max-width: 100%;
@@ -118,10 +121,23 @@ html, body {
   text-overflow: ellipsis;
 }
 .run-select:focus-visible { border-color: var(--agy); }
-.run-select option, .run-select optgroup {
-  background: var(--bg);
-  color: var(--fg);
-}
+.choice-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left; }
+.run-select::after { content: '▾'; color: var(--dim); }
+.menu-popover.run-list { left: 8px; right: auto; width: min(30rem, calc(100vw - 16px)); max-height: 72vh; overflow: auto; }
+.run-list fieldset { margin: 2px; padding: 2px; border: 0; min-width: 0; }
+.run-list legend { color: var(--dim); font-size: 11px; }
+.run-list button { display: flex; gap: 6px; align-items: center; width: 100%; border: 0; border-radius: 4px; padding: 6px; background: transparent; color: var(--fg); font: inherit; cursor: pointer; }
+.run-list button:hover, .run-list button[aria-current="true"] { background: var(--surface-2); }
+.gate-pill { flex-shrink: 0; }
+.gate-detail { margin-top: 8px; overflow-wrap: anywhere; }
+.gate-scores { display: flex; flex-wrap: wrap; gap: 4px 12px; }
+.gate-snapshot { color: var(--dim); overflow-wrap: anywhere; }
+.gate-finding { border-top: 1px solid var(--line); padding-top: 6px; margin-top: 6px; display: flex; flex-direction: column; gap: 3px; white-space: pre-wrap; }
+.gate-summary-text { line-height: 1.55; white-space: pre-wrap; }
+.gate-output { margin-top: 6px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); overflow: hidden; }
+.gate-output > summary { font-size: 11.5px; color: var(--dim); padding: 4px 8px; }
+.gate-output[open] > summary { border-bottom: 1px solid var(--line); }
+.gate-output > .verbatim { padding: 8px 10px; }
 
 .btn {
   height: 28px;

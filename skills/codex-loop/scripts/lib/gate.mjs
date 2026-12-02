@@ -1,0 +1,214 @@
+import { join } from 'node:path';
+import { inRange, nonblank, readConfig, selectedReviewer } from './config.mjs';
+import { isMainModule, writeFileAtomic } from './slots.mjs';
+import { jsonCli, readOptional, withFileLock, writeJson } from './review-io.mjs';
+import { captureBaseline, computeSnapshot, workspaceChange } from './review-snapshot.mjs';
+import { inconclusive, normalizeReceipt } from './review-receipt.mjs';
+
+const ledger = (runDir) => join(runDir, 'gate-state.json');
+export const withGate = (runDir, fn) => withFileLock(ledger(runDir), fn);
+
+export function readGate(runDir) {
+  const bytes = readOptional(ledger(runDir));
+  if (bytes === null) return null;
+  const state = JSON.parse(bytes);
+  if (state.schema_version !== 1 || typeof state.gate_locked !== 'boolean' || !Array.isArray(state.third_party_reviews)) {
+    throw new Error('Invalid gate-state.json');
+  }
+  return state;
+}
+
+export function saveGate(runDir, state) {
+  state.updated_at = new Date().toISOString();
+  writeJson(ledger(runDir), state);
+}
+
+function checkConfig(runDir) {
+  const config = readConfig();
+  const id = selectedReviewer(config);
+  const skip = !config.risk_gate.enabled || id === null;
+  const state = runDir && readGate(runDir);
+  if (state?.gate_locked) return { should_skip: false, reason: 'gate_locked', config_snapshot: state.config_snapshot };
+  const reviewer = config.third_party_reviewers.reviewers[id];
+  const config_snapshot = {
+    risk_gate: config.risk_gate,
+    reviewer: id === null ? null : {
+      id,
+      display_name: reviewer.display_name,
+      adapter: reviewer.adapter,
+      model: reviewer.model ?? null,
+      effort: reviewer.effort ?? null,
+    },
+  };
+  if (runDir) {
+    const next = state || { schema_version: 1, snapshot_id: null, volume_metrics: null, assessment: null,
+      gate_locked: false, third_party_reviews: [], final_status: 'pending_score', final_reason: '' };
+    if (skip || JSON.stringify(next.config_snapshot) !== JSON.stringify(config_snapshot)) {
+      next.final_status = skip ? 'skipped_unconfigured' : 'pending_score';
+      next.final_reason = skip ? (!config.risk_gate.enabled ? 'risk_gate disabled' : 'No enabled reviewer') : 'Awaiting risk assessment';
+      next.assessment = null;
+    }
+    next.config_snapshot = config_snapshot;
+    saveGate(runDir, next);
+  }
+  return { should_skip: skip, reason: skip ? 'skipped_unconfigured' : 'configured', config_snapshot };
+}
+
+function snapshot(state, { workDir, runDir, multiWorktree }) {
+  const result = computeSnapshot(workDir, runDir, multiWorktree || state.volume_metrics?.multi_worktree, state.baseline_head);
+  const { snapshot_id, volume_metrics } = result;
+  writeFileAtomic(join(runDir, 'final-diff.patch'), result.patch);
+  writeFileAtomic(join(runDir, 'diff-stat.txt'), [result.stat, ...volume_metrics.attribution_warnings].join('\n'));
+  if (snapshot_id !== state.snapshot_id || volume_metrics.volume !== state.volume_metrics?.volume) {
+    state.final_status = state.gate_locked ? 'pending_review' : 'pending_score';
+    state.final_reason = 'New snapshot requires assessment or review';
+    state.assessment = null;
+  }
+  Object.assign(state, { snapshot_id, volume_metrics, baseline_head: result.baseline_head });
+  saveGate(runDir, state);
+  return { snapshot_id, volume_metrics, attribution_warnings: volume_metrics.attribution_warnings };
+}
+
+function score(state, input) {
+  const a = input.assessment;
+  const providedIds = [input.snapshotId, a?.snapshot_id].filter((v) => v !== undefined && v !== null && v !== '');
+  if (!state.snapshot_id || !providedIds.length || providedIds.some((id) => id !== state.snapshot_id)) {
+    throw new Error('Missing or stale snapshot for score');
+  }
+  if (state.final_status === 'closed_by_user' || state.final_status === 'passed') {
+    throw new Error(`Snapshot is already finalized (${state.final_status}); take a new snapshot if code changed`);
+  }
+  if (!a || !inRange(a.scope, 3) || !inRange(a.risk, 4) || !['high', 'medium', 'low'].includes(a.confidence)
+    || typeof a.inconclusive !== 'boolean' || !nonblank(a.rationale) || !Array.isArray(a.watch_points)
+    || !a.watch_points.every(nonblank) || ('high_risk_path_evidence' in a && typeof a.high_risk_path_evidence !== 'string')) {
+    throw new Error('Invalid assessment (scope, risk, confidence, inconclusive, rationale, watch_points, high_risk_path_evidence)');
+  }
+  const { threshold, high_risk_floor } = state.config_snapshot.risk_gate;
+  const volume = state.volume_metrics.volume;
+  const total_score = volume + a.scope + a.risk;
+  const atFloor = a.risk >= high_risk_floor;
+  const borderline = Math.abs(Math.max(total_score - threshold, a.risk - high_risk_floor)) <= 1;
+  let decision;
+  if (a.inconclusive) decision = 'needs_user';
+  else if (state.gate_locked) decision = 'trigger';
+  else if (a.confidence === 'low' && borderline) decision = 'needs_user';
+  else if (total_score >= threshold) decision = 'trigger';
+  else if (atFloor) decision = nonblank(a.high_risk_path_evidence) ? 'trigger' : 'needs_user';
+  else decision = 'skip_low';
+  state.assessment = { snapshot_id: state.snapshot_id, volume, scope: a.scope, risk: a.risk, confidence: a.confidence,
+    inconclusive: a.inconclusive, rationale: a.rationale, watch_points: a.watch_points,
+    high_risk_path_evidence: a.high_risk_path_evidence ?? '', total_score, decision };
+  if (decision === 'trigger') state.gate_locked = true;
+  state.final_status = { trigger: 'pending_review', skip_low: 'skipped_low', needs_user: 'needs_user' }[decision];
+  state.final_reason = a.rationale;
+  saveGate(input.runDir, state);
+  return state.assessment;
+}
+
+export function nextRound(state, snapshotId) {
+  if (!state?.gate_locked || !state.snapshot_id || state.snapshot_id !== snapshotId) throw new Error('Review requires a locked gate and the reviewed snapshot_id');
+  if (state.final_status === 'closed_by_user') throw new Error('This snapshot was closed by the user');
+  if (state.final_status === 'needs_user') throw new Error('Resolve the inconclusive assessment before review');
+  if (state.third_party_reviews.length >= 2) throw new Error('Two review rounds used; user decision required');
+  return state.third_party_reviews.length + 1;
+}
+
+export function storeReview(runDir, state, reviewer, receipt, log, round, meta = {}) {
+  const review = {
+    round,
+    reviewer,
+    display_name: meta.display_name ?? state.config_snapshot?.reviewer?.display_name ?? null,
+    model: meta.model ?? null,
+    effort: meta.effort ?? null,
+    snapshot_id: state.snapshot_id,
+    ...receipt,
+    raw_output: meta.raw_output ?? '',
+    ...(meta.thinking ? { thinking: meta.thinking } : {}),
+    ...(meta.usage ? { usage: meta.usage } : {}),
+    ...(meta.dsh_session_id ? { dsh_session_id: meta.dsh_session_id } : {}),
+  };
+  writeFileAtomic(join(runDir, `third-party-review-${round}.log`), log);
+  writeJson(join(runDir, `third-party-review-${round}.json`), review);
+  state.third_party_reviews[round - 1] = review;
+  delete state.pending_external;
+  state.final_status = { pass: 'passed', changes_requested: 'blocked', inconclusive: 'inconclusive' }[receipt.verdict];
+  state.final_reason = receipt.summary || receipt.verdict;
+  saveGate(runDir, state);
+  return review;
+}
+
+function recordExternal(state, input) {
+  const pending = state.pending_external;
+  const round = pending ? pending.round : nextRound(state, input.snapshotId);
+  let receipt = normalizeReceipt(input.review);
+  if (pending) {
+    if (pending.snapshot_id !== input.snapshotId || state.snapshot_id !== input.snapshotId) throw new Error('External review belongs to a different snapshot');
+    const changed = workspaceChange(pending.fingerprint, pending.work_dir, ledger(input.runDir));
+    if (changed) receipt = inconclusive('workspace_tampered', changed);
+  }
+  const rawText = typeof input.review === 'string' ? input.review : JSON.stringify(input.review, null, 2);
+  const cfgRev = state.config_snapshot?.reviewer;
+  return storeReview(input.runDir, state, pending?.reviewer ?? input.reviewer ?? cfgRev.id, receipt, rawText, round, {
+    display_name: pending?.display_name ?? cfgRev?.display_name ?? null,
+    model: nonblank(input.model) ? input.model.trim() : (pending?.model ?? cfgRev?.model ?? null),
+    effort: nonblank(input.effort) ? input.effort.trim() : (pending?.effort ?? cfgRev?.effort ?? null),
+    raw_output: rawText,
+  });
+}
+
+function finalize(state, input) {
+  const blocked = (reason) => ({ ok: false, final_status: state.final_status, reason });
+  if (state.final_status === 'skipped_unconfigured' && !state.gate_locked) return { ok: true, final_status: state.final_status };
+  if (!['skipped_low', 'passed', 'closed_by_user'].includes(state.final_status)) return blocked(state.final_reason || state.final_status);
+  if (state.final_status === 'closed_by_user' && !state.snapshot_id) return { ok: true, final_status: state.final_status, reason: state.final_reason };
+  const current = input.workDir ? computeSnapshot(input.workDir, input.runDir, false, state.baseline_head).snapshot_id : input.snapshotId;
+  if (!current || !state.snapshot_id || current !== state.snapshot_id) return blocked('Current snapshot differs or is missing; capture and assess the latest code');
+  if (state.final_status === 'skipped_low' && (state.gate_locked || state.assessment?.snapshot_id !== current || state.assessment.decision !== 'skip_low')) {
+    return blocked('Missing current low-risk decision or gate already locked');
+  }
+  if (state.final_status === 'passed') {
+    const latest = state.third_party_reviews.at(-1);
+    if (latest?.snapshot_id !== current || normalizeReceipt(latest).verdict !== 'pass') {
+      return blocked('Current snapshot has no matching PASS without unresolved [BLOCKING] findings');
+    }
+  }
+  return { ok: true, snapshot_id: current, final_status: state.final_status, reason: state.final_reason };
+}
+
+export async function gateAction(action, input) {
+  if (action === 'check-config' && !input.runDir) return checkConfig();
+  if (!input.runDir) throw new Error('RunDir is required');
+  return withGate(input.runDir, () => {
+    if (action === 'capture-baseline') return captureBaseline(input.workDir, input.runDir);
+    if (action === 'check-config') return checkConfig(input.runDir);
+    if (action === 'finalize') {
+      try {
+        const state = readGate(input.runDir);
+        return state ? finalize(state, input) : { ok: false, reason: 'Missing gate-state.json' };
+      } catch (error) {
+        return { ok: false, reason: 'Cannot verify final snapshot: ' + error.message };
+      }
+    }
+    const state = readGate(input.runDir);
+    if (!state) throw new Error('Missing gate-state.json; run check-config first');
+    switch (action) {
+      case 'close-by-user':
+        if (!nonblank(input.reason)) throw new Error('Explicit user decision and reason required');
+        if (input.workDir) snapshot(state, input);
+        state.final_status = 'closed_by_user';
+        state.final_reason = input.reason;
+        delete state.pending_external;
+        saveGate(input.runDir, state);
+        return { ok: true, final_status: state.final_status, reason: state.final_reason };
+      case 'snapshot':
+      case 'record-score':
+        if (!state.config_snapshot.reviewer || !state.config_snapshot.risk_gate.enabled) throw new Error('Risk gate is unconfigured or disabled');
+        if (state.pending_external) throw new Error('Record the outstanding MCP review before taking a new snapshot or score');
+        return action === 'snapshot' ? snapshot(state, input) : score(state, input);
+      case 'record-review': return recordExternal(state, input);
+      default: throw new Error(`Unknown gate action: ${action}`);
+    }
+  });
+}
+
+if (isMainModule(import.meta.url)) await jsonCli(gateAction);

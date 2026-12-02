@@ -2,8 +2,8 @@
 name: codex-loop
 description: >-
   手动触发的 Antigravity 与 Codex 双向协作闭环（支持派单实现、只读反向审查、双盲独立方案）。
-  仅当用户明确要求调用 Codex 或 codex-loop（例如“用 codex 做”“派给 codex”“让 codex 审一下”
-  “让 codex 独立出方案”）时启用；讨论、查看或修改本 Skill 本身，以及未要求调用 Codex 的常规请求，均不要激活。
+  支持通过 codex-loop 管理第三方审查本地配置。仅当用户明确要求管理该配置或调用 Codex 或 codex-loop（例如“用 codex 做”“派给 codex”“让 codex 审一下”
+  “让 codex 独立出方案”）时启用。讨论、查看或修改本 Skill 本身，以及常规对话均不激活。
 ---
 
 # Antigravity + Codex 双向协作闭环
@@ -193,7 +193,7 @@ pwsh -NoProfile -File "<skill-dir>\scripts\run-codex.ps1" `
 3. **扫两大红线、同类改全与设计吹哨**：逐项筛查「过度防御（`[DELETE_OVERDEFENSE]`）」与「不粘锅/半成品/改不全（`[MUST_FIX]`）」，**不得因功能跑通或测试全绿就跳过必要性审查**——逐条核对 Diff 新增防御与 `guards_and_fallbacks` 是否有真实上游契约/调用链依据（仅写“单测已覆盖”不算证据），专项排查新增字段/状态列是否存在只写不读的死代码，以及是否擅自增加了前端替后端兜底校验、阻断弹窗或额外预检请求；同时审阅 `design_concerns`（真有代码证据的方案隐患及时处理或转告用户，凑数的假想风险直接滤掉）。**遇到拿不准该留还是该删的防御、拦截或业务边界（即使 Codex 给出了代码级技术理由），禁止默认全盘接受或顺手放行**，先向用户列出争议项与保留/删除代价确认后再决定留删或打回。命中明确阻断项果断打回，发现一处同类漏改时打回清单明确要求全仓扫齐同类；涉及实测 Bug 或反复踩坑的契约错，且仓库已有类型/测试体系时，顺手要求补一条针对性守卫拦截。纯风格建议不单独触发返工。
 4. **原会话精准打回**：
    - 续跑不传 `-TaskKind` / `-Mode` / `-AddDir` 以及首轮显式指定过的 `-Model` / `-ReasoningEffort` / `-ServiceTier` 时，脚本自动继承该会话上一轮设置；若首轮本身未覆盖模型和 Effort，续跑也继续沿用 Codex 全局配置。
-   - 将带 `文件:行号 + 原因 + 目标改法` 的返工单写入 `$RunDir\rework-N.txt`，原会话续跑：
+   - 将稳定 ID、问题与依据、建议改法写入 `$RunDir\rework-N.txt`。首轮 `implement`/`review` 及所有 `plan` 轮次的 `review_responses` 均填 `[]`；返工逐条回应，同轮完成并验证 accept 和契约内 partial。reject 和涉边界 partial 暂缓该项改动，给出硬证据与建议。AGY 复核源码后按 uphold / amend / withdraw / refer_user 裁定，每项只质证一轮，驳回后下轮标 `[FINAL_RULING]`。中性任务书与裁决标准见 [review-rubric.md](./references/review-rubric.md)。原会话续跑：
      ```powershell
      pwsh -NoProfile -File "<skill-dir>\scripts\run-codex.ps1" `
        -WorkDir "<工作区绝对路径>" `
@@ -206,6 +206,12 @@ pwsh -NoProfile -File "<skill-dir>\scripts\run-codex.ps1" `
    - 默认最多打回 **2 轮**（共最多 3 次 Codex 调用）。第 2 轮集中复查已报问题与修复引入的回归。
    - 第 2 轮返工后若仅剩零碎尾项（如删几行多余 `?.` 或死代码），由主控**直接修改并验证收口**，不再重拉 Codex。
    - 若根因仍未解决或越改越乱，立即止损停止循环，向用户呈现已尝试步骤、卡点证据与可选方案。
+
+### 4.5 风险评分与第三方独立审查门禁
+
+闭环产生代码改动且主控与 Codex 均通过后，先运行 `gate-codex-loop.ps1 -Action check-config -RunDir $RunDir`。未启用审查者时直接记录免审，跳过 diff 导出、评分子代理与外部调用。多 worktree 在主仓集成验证通过后，基于主仓首轮基线用 `-MultiWorktree` 统一评一次。
+
+已有启用配置时导出净 diff。干净只读轻量子代理评范围和风险，脚本合计 10 分。达到阈值或触及实际高风险路径时锁定门禁。修复后用最新快照复审，交付前执行 `finalize -WorkDir`。证据不足、无法消解的边界争议、篡改或两轮独审后仍阻塞时交用户裁决。命令、模板及复审协议见 [third-party-gate.md](./references/third-party-gate.md)。
 
 ### 5. 终验与干净交付
 
@@ -233,6 +239,7 @@ pwsh -NoProfile -File "<skill-dir>\scripts\run-codex.ps1" `
 3. **过滤收敛与轮次上限**：
    - 主控收到 `done` 后按 [review-rubric.md](./references/review-rubric.md) 逐条对照真实代码核验：既无运行复现、又无法从现行契约/真实调用方/可达操作顺序证明后果的条目，以及上游契约已保证的条目直接过滤，**不要为了迁就 Codex 在自己代码里加多余防御代码**；对有实证的 `[BLOCKING]` 项（及顺手认可的 `[ADVISORY]` 项），**仅在当前任务已授权修复/实施时直接修改，纯只读审查只交付核验结论与改法**；凡遇到现有契约之外、拿不准的防御/拦截/业务边界建议（如废弃字段兼容、旧页回读、前端替后端兜底、新增阻断弹窗或预检请求），**禁止因 Codex 给出技术理由就默认全盘接受或写入 `AGENTS.md`/设计文档**，必须列出代价先问用户拍板后再落地。
    - 修复后如需复审，用同一 `-SessionId` 和 `-RunDir` 原会话续跑；**最多审 2 轮**。第 2 轮后仍有争议的，由主控整理代码证据与取舍交用户拍板。
+   - 产生代码改动的闭环在双方通过后同样执行第 4.5 步。纯只读审查、纯方案直接交付。
 
 ---
 
@@ -250,6 +257,10 @@ pwsh -NoProfile -File "<skill-dir>\scripts\run-codex.ps1" `
    - 仅对**会改变方案选择**的分歧做一次定向复核；拍板落地时另开 `-TaskKind implement` 执行会话（或由主控直接实施）。
 
 ---
+
+## 本地配置管理
+
+用户明确要求通过 codex-loop 设置门槛或审查者时，使用 `scripts/config-codex-loop.ps1` 管理 `~/.config/codex-loop/config.json`。`CODEX_LOOP_CONFIG` 可指定独立配置。按用户给定的改动执行并用 `doctor` 核验。示例见 [third-party-gate.md](./references/third-party-gate.md)。
 
 ## 跨端单源同步说明（供开源与本地部署参考）
 

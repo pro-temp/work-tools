@@ -116,9 +116,12 @@ pwsh -NoProfile -File "<skill-dir>\scripts\run-codex.ps1" `
 
 ## 核心设计
 
+- **同轮质证**。AGY 给每条阻断项稳定 ID。Codex 将接受项和契约内部分接受项当轮改完、验证，其余给证据和替代建议。AGY 核验源码后裁定，单项最多质证一轮，总返工仍限两轮。
+- **按风险独审**。双方通过后先查本地配置。配置启用审查者时按规模、范围、风险计 10 分，默认总分 ≥6 或实际路径风险 ≥3 触发。门禁锁到最终快照，代码变化须重审。Viewer 分别展示本轮回执、整单门禁与逐轮发现。
+
 - **私有 `app-server` 引擎与实时纠偏打断**：默认每单启动独立 `codex app-server --listen stdio://` 子进程并开放本地认证 Named Pipe 控制通道（保留 `-Engine exec` 兼容回退），支持运行中通过 [scripts/steer-codex.ps1](./scripts/steer-codex.ps1) 立即发 `turn/steer` 原地纠偏转向（带 `clientUserMessageId` 幂等对账）或 `turn/interrupt` 优雅中止/换轮，无需干等结束后 `resume`。
 - **硬并发上限 2 与自动 `git worktree` 双写隔离**：通过 Windows Named Pipe 跨进程排他锁与独立槽位表（[scripts/lib/slots.mjs](./scripts/lib/slots.mjs)）硬限最多 2 个在跑派单（满额返回 `slots_full`），配合 Windows Job Object（`KILL_ON_JOB_CLOSE`）防止崩溃孤儿占槽；同仓并发写任务可通过 [scripts/worktree-codex.ps1](./scripts/worktree-codex.ps1) 自动执行 `prepare` / `inspect` / `integrate -DryRun` / `integrate` / `cleanup` 隔离集成闭环（`-LinkDirs` 为共享可写目录联接，仅适用于不会写入依赖目录的子单）。
-- **强结构化回执与主控核验**：通过 [references/codex-handoff.schema.json](./references/codex-handoff.schema.json) 与 [scripts/lib/schema-validate.mjs](./scripts/lib/schema-validate.mjs) 校验 11 个必填字段的结构与三态载荷一致性（`guards_and_fallbacks`、`verification`、`design_concerns` 等），再由主控对照真实 `git diff` 与契约核查漏报及证据有效性。
+- **强结构化回执与主控核验**。Schema 与语义校验覆盖 12 个必填字段、三态载荷、只读边界及逐条 `review_responses`，主控再对照真实 diff 和调用契约复核。
 - **权限硬锁与续跑防提权**：`-TaskKind plan|review` 启动前拒绝任何写权限参数；跨 `$RunDir` 续跑若无法从本地状态或 `rollout` 还原原权限，直接报 `unknown_resume_mode` 退出，绝不静默落回 `--yolo`。
 - **脏工作区首轮基线保护**：`-CaptureBaseline` 在首次运行时记录 `HEAD`、`status`、`diff` 与 `diff --cached`，复用 `$RunDir` 开新会话（如遇 `active_writer`）时自动保留首轮基线不覆盖。
 - **实时可观测与桌面直达**：流式写入 `*.events.jsonl`（含实时命令/回复增量与轮中纠偏事件）与 `*.status.json`，支持通过 [scripts/wait-desktop-link.ps1](./scripts/wait-desktop-link.ps1) 快速拿到 `codex://threads/<id>` 链接，并自动将新派单登记到 Codex Desktop 的「Codex 派单」分区。
@@ -136,14 +139,24 @@ codex-loop/
 │   └── openai.yaml                      # Codex 侧技能元信息（关闭隐式自动触发）
 ├── references/
 │   ├── codex-handoff.schema.json        # Codex 结构化回执 JSON Schema
-│   └── review-rubric.md                 # 严审红线、返工分级、反向审查过滤与打回模板
+│   ├── review-rubric.md                 # 严审、打回质证与终局裁定
+│   └── third-party-gate.md              # 评分、独审配置、送审和人工裁决模板
+├── tests/                               # 零依赖 node:test
 └── scripts/
     ├── run-codex.ps1                    # 核心封装脚本（默认 app-server 引擎、exec 回退、双槽限流、Job Object）
     ├── steer-codex.ps1                  # 运行中实时纠偏（turn/steer）与打断（turn/interrupt）入口
     ├── worktree-codex.ps1               # 同仓双写自动 git worktree 准备、巡检、安全集成与清理
+    ├── config-codex-loop.ps1            # 本地配置管理与 doctor
+    ├── gate-codex-loop.ps1              # 快照、评分、记账与交付硬检查
+    ├── run-third-party-review.ps1       # DSH、CLI 审查与 MCP 移交
     ├── wait-desktop-link.ps1            # 后台派单时短等桌面直达链接
     ├── add-sidebar-thread.ps1           # exec 回退引擎使用的桌面侧栏分区登记助手
     └── lib/
+        ├── config.mjs / gate.mjs        # 配置契约、快照绑定和账本状态转换
+        ├── review-snapshot.mjs          # 私有 Git 索引、净 diff、只读指纹
+        ├── third-party-runner.mjs       # 审查器调用与进程树超时回收
+        ├── review-receipt.mjs           # JSON 与 Markdown 独审回执归一化
+        ├── review-io.mjs / invoke-review-command.ps1  # 原子记账与命令入口
         ├── app-server-runner.mjs        # 私有 app-server stdio 客户端、流式事件投影与 Named Pipe 控制服务
         ├── control-client.mjs           # Named Pipe 认证控制客户端与状态轮询
         ├── slots.mjs                    # 跨进程并发槽位表与崩溃进程树回收
@@ -154,6 +167,29 @@ codex-loop/
 ---
 
 ## 注意事项
+
+### 配置和使用独审
+
+在 `scripts/` 下执行。默认配置位于 `~/.config/codex-loop/config.json`，用 `CODEX_LOOP_CONFIG` 可切换配置文件。
+
+```powershell
+./config-codex-loop.ps1 -Action set-reviewer -Reviewer audit -ReviewerJson '{"enabled":true,"display_name":"DSH 独审","adapter":"dsh-headless"}'
+./config-codex-loop.ps1 -Action set-default -Reviewer audit
+./config-codex-loop.ps1 -Action doctor
+$config = ./gate-codex-loop.ps1 -Action check-config -RunDir $run | ConvertFrom-Json
+if (!$config.should_skip) {
+    $s = ./gate-codex-loop.ps1 -Action snapshot -WorkDir $work -RunDir $run | ConvertFrom-Json
+    # $assessmentJson 来自对该快照评分的干净只读子代理
+    $score = ./gate-codex-loop.ps1 -Action record-score -RunDir $run -SnapshotId $s.snapshot_id -AssessmentJson $assessmentJson | ConvertFrom-Json
+    if ($score.decision -eq 'trigger') {
+        ./run-third-party-review.ps1 -RunDir $run -WorkDir $work -SnapshotId $s.snapshot_id -Task '用户目标与验收条件'
+    }
+    # needs_user、独审阻断或故障时按裁决卡处理
+}
+./gate-codex-loop.ps1 -Action finalize -RunDir $run -WorkDir $work
+```
+
+自然语言配置、可直接填用的 record-score 命令和复审流程见 [第三方独立审查门禁](./references/third-party-gate.md)。
 
 - **为什么实现模式默认 `-Mode yolo`**：Windows 下 Codex 的 `unelevated` 沙箱经常拦截项目内正常写/删文件，因此纯项目内作业默认使用 `yolo`，改由任务书边界 + 事后真实 `git diff` 严审兜底；涉及系统环境、全局安装或安全设置时请显式传 `-Mode auto` 或由主控报批代执行。
 - **只读模式的落盘边界**：`-TaskKind plan|review` 保证不对目标工作区写文件，但脚本仍会在 `$RunDir` 写入状态/事件日志并登记桌面侧栏。若场景严格要求本机零写入，直接在已打开的独立会话中输出文本即可。

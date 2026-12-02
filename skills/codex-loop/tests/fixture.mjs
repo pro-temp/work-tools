@@ -1,0 +1,54 @@
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { configAction } from '../scripts/lib/config.mjs';
+import { gateAction } from '../scripts/lib/gate.mjs';
+
+export function temporary(t) {
+  const root = mkdtempSync(join(tmpdir(), 'loop review '));
+  const previous = process.env.CODEX_LOOP_CONFIG;
+  process.env.CODEX_LOOP_CONFIG = join(root, 'config', 'config.json');
+  t.after(() => {
+    if (previous === undefined) delete process.env.CODEX_LOOP_CONFIG;
+    else process.env.CODEX_LOOP_CONFIG = previous;
+    rmSync(root, { recursive: true, force: true });
+  });
+  return root;
+}
+
+export const cli = { enabled: true, display_name: '审查', adapter: 'cli', command: process.execPath };
+export const assessment = { scope: 3, risk: 3, confidence: 'high', inconclusive: false, rationale: 'Two consumers call the write path',
+  watch_points: ['src/write'], high_risk_path_evidence: 'src/write:9 persists the operation' };
+export const pass = { verdict: 'PASS', summary: 'checked', findings: [] };
+export const change = { verdict: 'CHANGES_REQUESTED', summary: 'fix', findings: [{ severity: 'blocking', issue: 'write regression', evidence: 'caller:2', suggestion: 'restore contract' }] };
+
+export function repo(t) {
+  const root = temporary(t);
+  const workDir = join(root, 'work tree');
+  const runDir = join(root, 'run dir');
+  mkdirSync(workDir);
+  mkdirSync(runDir);
+  const git = (...args) => execFileSync('git', args, { cwd: workDir, encoding: 'utf8', windowsHide: true });
+  git('init', '-q');
+  git('config', 'user.name', 'Test');
+  git('config', 'user.email', 'test@invalid.local');
+  git('config', 'core.autocrlf', 'false');
+  git('config', 'commit.gpgsign', 'false');
+  const write = (file, content) => writeFileSync(join(workDir, file), content);
+  write('tracked', 'start\n');
+  git('add', 'tracked');
+  git('commit', '-qm', 'base');
+  const action = (name, input = {}) => gateAction(name, { workDir, runDir, ...input });
+  return { root, workDir, runDir, git, write, action };
+}
+
+export async function ready(t, settings = cli) {
+  const f = repo(t);
+  await configAction('set-reviewer', { reviewer: 'audit', settings });
+  f.write('tracked', 'now changed\n');
+  await f.action('check-config');
+  const { snapshot_id } = await f.action('snapshot');
+  await f.action('record-score', { assessment, snapshotId: snapshot_id });
+  return { ...f, snapshotId: snapshot_id };
+}

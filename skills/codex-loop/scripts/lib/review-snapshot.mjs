@@ -1,0 +1,182 @@
+import { createHash } from 'node:crypto';
+import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync } from 'node:fs';
+import { delimiter, isAbsolute, join, posix, relative, sep } from 'node:path';
+import { git, quoteGitAlternateDir } from './worktree.mjs';
+import { readOptional } from './review-io.mjs';
+import { writeFileAtomic } from './slots.mjs';
+
+const diffFlags = ['--no-renames', '--no-ext-diff', '--no-textconv', '--no-color', '--ignore-submodules=none'];
+const patchFlags = [...diffFlags, '--binary', '--full-index', '--src-prefix=a/', '--dst-prefix=b/'];
+export const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
+
+function currentHead(root) {
+  try {
+    return git(['rev-parse', '--verify', '--quiet', 'HEAD'], root).trim();
+  } catch (error) {
+    if (error.status === 1) return ''; // Unborn branch.
+    throw error;
+  }
+}
+
+export function captureBaseline(workDir, runDir) {
+  const suffixes = ['head.txt', 'status.txt', 'cached.patch', 'diff.patch'];
+  const paths = suffixes.map((s) => join(runDir, 'baseline.' + s));
+  if (paths.every((p) => existsSync(p))) return { preserved: true };
+  const raw = (args) => git(['--no-optional-locks', ...args], workDir, { encoding: 'buffer' });
+  const bytes = [currentHead(workDir), raw(['-c', 'core.quotePath=false', 'status', '--porcelain=v1', '-uall']),
+    raw(['diff', '--cached', ...patchFlags]), raw(['diff', ...patchFlags])];
+  paths.forEach((path, i) => writeFileAtomic(path, bytes[i]));
+  return { preserved: false };
+}
+
+// Porcelain v1 without -z C-quotes tabs, quotes and (by default) UTF-8 bytes.
+function porcelainPath(name) {
+  if (!name.startsWith('"')) return name;
+  const bytes = [];
+  const escapes = { a: 7, b: 8, t: 9, n: 10, v: 11, f: 12, r: 13, '"': 34, '\\': 92 };
+  for (const match of name.slice(1, -1).matchAll(/\\([0-7]{3}|.)|[^\\]+/gs)) {
+    if (!match[1]) bytes.push(Buffer.from(match[0]));
+    else bytes.push(Buffer.from([match[1].length === 3 ? parseInt(match[1], 8) : escapes[match[1]]]));
+  }
+  return Buffer.concat(bytes).toString('utf8');
+}
+
+export function volumeScore(lines, files, multiWorktree = false) {
+  if (multiWorktree || lines > 250 || files > 10) return 3;
+  if (lines > 80 || files > 4) return 2;
+  if (lines > 20 || files > 2) return 1;
+  return 0;
+}
+
+function scopedPaths(root, excluded) {
+  const paths = ['.'];
+  if (excluded) {
+    const p = relative(root, excluded);
+    if (p && !isAbsolute(p) && p !== '..' && !p.startsWith('..' + sep)) paths.push(':(top,exclude,literal)' + p.split(sep).join('/'));
+  }
+  return paths;
+}
+
+function gitlinks(records, root) {
+  return records.filter((s) => s.startsWith('160000 ')).map((s) => s.slice(s.indexOf('\t') + 1))
+    .filter((name) => existsSync(join(root, name, '.git')) && lstatSync(join(root, name)).isDirectory());
+}
+
+export function computeSnapshot(workDir, runDir, multiWorktree = false, originalHead) {
+  const root = realpathSync(git(['rev-parse', '--show-toplevel'], workDir).trim());
+  mkdirSync(runDir, { recursive: true });
+  const archive = realpathSync(runDir);
+  const runRelative = relative(root, archive).split(sep).join('/');
+  if (!runRelative) throw new Error('RunDir must be separate from the Git root');
+  const paths = scopedPaths(root, archive);
+  const baseline = (suffix) => readOptional(join(runDir, 'baseline.' + suffix));
+  const recordedHead = baseline('head.txt');
+  const baseHead = recordedHead === null ? (originalHead ?? currentHead(root)) : recordedHead.toString().trim();
+  const status = baseline('status.txt');
+  const cached = baseline('cached.patch');
+  const unstaged = baseline('diff.patch');
+  const warnings = [];
+  if ([recordedHead, status, cached, unstaged].some((b) => b !== null)
+    && [recordedHead, status, cached, unstaged].includes(null)) warnings.push('Incomplete baseline. Verify attribution against the original worktree.');
+  if (baseHead && !/^(?:[a-f\d]{40}|[a-f\d]{64})$/i.test(baseHead)) throw new Error('Invalid baseline HEAD object ID');
+  const scratch = mkdtempSync(join(archive, '.snapshot-'));
+  try {
+    const objects = join(scratch, 'objects');
+    mkdirSync(objects);
+    const [index, realObjects] = git(['rev-parse', '--path-format=absolute', '--git-path', 'index', '--git-path', 'objects'], root).trimEnd().split(/\r?\n/);
+    const env = { GIT_INDEX_FILE: join(scratch, 'index'), GIT_OBJECT_DIRECTORY: objects,
+      GIT_ALTERNATE_OBJECT_DIRECTORIES: [quoteGitAlternateDir(realObjects), process.env.GIT_ALTERNATE_OBJECT_DIRECTORIES].filter(Boolean).join(delimiter) };
+    const run = (args, input) => git(['--no-optional-locks', ...args], root, { env, input, encoding: 'buffer' });
+    const resetBase = () => run(['read-tree', baseHead || '--empty']);
+    resetBase();
+    try {
+      for (const bytes of [cached, unstaged]) {
+        if (!bytes?.length || (bytes.length <= 2 && !bytes.toString().trim())) continue;
+        // Windows WriteAllLines persisted older git output with CRLF separators.
+        const patch = bytes.subarray(0, bytes.indexOf(10)).at(-1) === 13
+          ? Buffer.from(bytes.toString('latin1').replaceAll('\r\n', '\n'), 'latin1') : bytes;
+        run(['apply', '--cached', '--whitespace=nowarn', '-'], patch);
+      }
+    } catch (error) {
+      warnings.push('Cannot reconstruct saved baseline patches: ' + error.stderr.toString().trim());
+      resetBase(); // Keep the full candidate diff visible for attribution.
+    }
+    const baseTree = run(['write-tree']).toString().trim();
+    if (existsSync(index)) copyFileSync(index, env.GIT_INDEX_FILE);
+    else run(['read-tree', '--empty']);
+    run(['add', '-A', '--', ...paths]);
+    const entries = run(['ls-files', '--stage', '-z', '--', ...paths]).toString().split('\0').filter(Boolean);
+    for (const name of gitlinks(entries, root)) {
+      const dir = join(root, name);
+      const dirty = git(['--no-optional-locks', 'status', '--porcelain=v1', '-uall', '--ignore-submodules=none', '--', ...scopedPaths(dir, archive)], dir);
+      if (dirty) warnings.push(`Uncommitted nested Git worktree ${JSON.stringify(name)}: review its source separately. SHA-256 ${workspaceFingerprint(dir, archive)}`);
+    }
+    const uncertain = new Set((status?.toString('utf8') ?? '').split(/\r?\n/).filter((s) => s.startsWith('?? '))
+      .map((s) => porcelainPath(s.slice(3)).replace(/\/$/, ''))
+      .filter((name) => name !== runRelative && !name.startsWith(runRelative + '/')));
+    let unknownState = '';
+    if (uncertain.size) {
+      for (const name of uncertain) warnings.push(`Existing untracked path ${JSON.stringify(name)}: baseline contains no original bytes; check ownership of changes.`);
+      const omitted = [];
+      const records = [];
+      for (const record of entries) {
+        const name = record.slice(record.indexOf('\t') + 1);
+        for (let p = name; p !== '.'; p = posix.dirname(p)) {
+          if (uncertain.has(p)) {
+            omitted.push(name);
+            records.push(record);
+            break;
+          }
+        }
+      }
+      if (omitted.length) run(['update-index', '--force-remove', '-z', '--stdin'], Buffer.from(omitted.join('\0') + '\0'));
+      unknownState = sha256(records.join('\0'));
+    }
+    const args = ['--cached', baseTree, '--', ...paths];
+    const patch = run(['diff', ...patchFlags, ...args]);
+    const rows = run(['diff', '--numstat', '-z', ...diffFlags, ...args]).toString().split('\0').filter(Boolean);
+    let additions = 0;
+    let deletions = 0;
+    for (const row of rows) {
+      const [added, removed] = row.split('\t');
+      if (added !== '-') { additions += Number(added); deletions += Number(removed); }
+    }
+    // Bind excluded, unattributable content to the same reviewed artifact without exporting its bytes.
+    const header = warnings.length ? Buffer.from(warnings.map((s) => '# ' + JSON.stringify(s) + '\n').join('')
+      + (unknownState ? '# Unattributed paths SHA-256: ' + unknownState + '\n' : '')) : Buffer.alloc(0);
+    const artifact = Buffer.concat([header, patch]);
+    const lines = additions + deletions;
+    return { patch: artifact, stat: run(['diff', '--stat', ...diffFlags, ...args]).toString(),
+      baseline_head: baseHead, snapshot_id: sha256(artifact), volume_metrics: { additions, deletions, lines, files: rows.length,
+        multi_worktree: multiWorktree, volume: volumeScore(lines, rows.length, multiWorktree), attribution_warnings: warnings } };
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+}
+
+export function workspaceFingerprint(workDir, excluded) {
+  const root = git(['rev-parse', '--show-toplevel'], workDir).trim();
+  const run = (args) => git(['--no-optional-locks', ...args], root, { encoding: 'buffer' });
+  const paths = ['--', ...scopedPaths(root, excluded)];
+  const digests = [currentHead(root), sha256(run(['status', '--porcelain=v1', '-z', '-uall', '--ignore-submodules=none', ...paths])),
+    sha256(run(['diff', ...patchFlags, ...paths])), sha256(run(['diff', '--cached', ...patchFlags, ...paths]))];
+  const entries = run(['ls-files', '--stage', '-z', ...paths]).toString().split('\0');
+  for (const name of gitlinks(entries, root)) digests.push(name, workspaceFingerprint(join(root, name), excluded));
+  // Porcelain records only the name of an untracked file, even when its bytes change.
+  for (const name of run(['ls-files', '--others', '--exclude-standard', '-z', ...paths]).toString().split('\0').filter(Boolean)) {
+    const path = join(root, name);
+    const st = lstatSync(path);
+    // ls-files lists an untracked embedded Git repo as a directory, not as individual files.
+    const digest = st.isDirectory() ? workspaceFingerprint(path, excluded) : sha256(st.isSymbolicLink() ? readlinkSync(path) : readFileSync(path));
+    digests.push(name, String(st.mode), digest);
+  }
+  return sha256(JSON.stringify(digests));
+}
+
+export function workspaceChange(before, workDir, accountingFile) {
+  try {
+    return workspaceFingerprint(workDir, accountingFile) === before ? null : 'Git workspace changed during independent review';
+  } catch (error) {
+    return 'Could not reproduce the pre-review Git fingerprint: ' + error.message;
+  }
+}

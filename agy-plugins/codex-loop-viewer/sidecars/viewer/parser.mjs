@@ -18,6 +18,8 @@ import zlib from 'node:zlib';
 
 export const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SAFE_TURN_ID_RE = /^[a-z0-9-]+$/i;
+const REVIEW_FILE_RE = /^third-party-review-[1-9]\d*\.json$/;
+const REVIEW_LOG_RE = /^third-party-review-[1-9]\d*\.log$/;
 const DESKTOP_TURN_RE = /^desktop-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})-(\d+)$/i;
 const MAX_INLINE_OUTPUT_CHARS = 200_000;
 const DEFAULT_RAW_LIMIT_BYTES = 512 * 1024;
@@ -437,6 +439,130 @@ function readStatusRecordsInDir(dir) {
   return records;
 }
 
+function gateManifest(runDir) {
+  const names = [
+    'gate-state.json',
+    ...safeReaddir(runDir).map((e) => e.name).filter((n) => REVIEW_FILE_RE.test(n) || REVIEW_LOG_RE.test(n)).sort(),
+  ];
+  const files = new Map();
+  const stamps = [];
+  let updatedMs = 0;
+  for (const name of names) {
+    const path = resolveContainedFile(runDir, join(runDir, name));
+    const stat = statInfo(path);
+    if (!stat) continue;
+    files.set(name, path);
+    stamps.push(`${name}:${stat.mtimeMs}:${stat.size}`);
+    updatedMs = Math.max(updatedMs, stat.mtimeMs);
+  }
+  return { files, signature: stamps.join('|'), updatedMs };
+}
+
+function clipInlineText(text) {
+  if (typeof text !== 'string' || !text) return '';
+  return text.length > MAX_INLINE_OUTPUT_CHARS ? `${text.slice(0, MAX_INLINE_OUTPUT_CHARS)}\n…(已截断，完整内容请看日志)` : text;
+}
+
+function decodeReviewDisplay(r) {
+  let rawOutput = typeof r.raw_output === 'string' ? r.raw_output.trim() : '';
+  let thinking = typeof r.thinking === 'string' ? r.thinking.trim() : '';
+  let usage = sanitizeUsage(r.usage);
+  // Legacy / timed-out DSH raw_output may contain raw NDJSON lines; decode them into readable text/thinking.
+  if (rawOutput.startsWith('{"type":')) {
+    const lines = rawOutput.split(/\r?\n/).filter((l) => l.trim());
+    const events = [];
+    for (const line of lines) {
+      try { events.push(JSON.parse(line)); } catch {}
+    }
+    if (events.length && events.some((e) => e && typeof e.type === 'string')) {
+      if (!thinking) {
+        thinking = events.filter((e) => e?.type === 'thinking' && typeof e.text === 'string' && e.text.trim())
+          .map((e) => e.text.trim()).join('\n\n');
+      }
+      const finalEv = events.at(-1)?.type === 'final' ? events.at(-1) : null;
+      rawOutput = typeof finalEv?.text === 'string' && finalEv.text.trim()
+        ? finalEv.text.trim()
+        : events.filter((e) => e?.type === 'text' && typeof e.text === 'string' && e.text.trim())
+          .map((e) => e.text.trim()).join('\n\n');
+      if (!usage) {
+        let total = null;
+        for (const ev of events) {
+          if (ev?.type !== 'status' || ev.phase !== 'step_end' || !ev.usage || typeof ev.usage !== 'object') continue;
+          if (!total) total = { input_tokens: 0, output_tokens: 0, cached_input_tokens: 0, reasoning_output_tokens: 0 };
+          if (Number.isFinite(ev.usage.inputTokens)) total.input_tokens += ev.usage.inputTokens;
+          if (Number.isFinite(ev.usage.outputTokens)) total.output_tokens += ev.usage.outputTokens;
+          if (Number.isFinite(ev.usage.cacheReadTokens)) total.cached_input_tokens += ev.usage.cacheReadTokens;
+          if (Number.isFinite(ev.usage.reasoningTokens)) total.reasoning_output_tokens += ev.usage.reasoningTokens;
+        }
+        usage = sanitizeUsage(total);
+      }
+    }
+  }
+  return { raw_output: clipInlineText(rawOutput), thinking: clipInlineText(thinking), usage };
+}
+
+function sanitizeUsage(usage) {
+  if (!usage || typeof usage !== 'object') return null;
+  const out = {};
+  for (const k of ['input_tokens', 'cached_input_tokens', 'output_tokens', 'reasoning_output_tokens']) {
+    if (typeof usage[k] === 'number' && Number.isFinite(usage[k])) out[k] = usage[k];
+  }
+  return Object.keys(out).length ? out : null;
+}
+
+function gateSummary(manifest, detailed = false) {
+  const path = manifest.files.get('gate-state.json');
+  if (!path) return null;
+  const state = readCachedJson(path);
+  if (!state || state.schema_version !== 1 || !Array.isArray(state.third_party_reviews)
+    || state.third_party_reviews.some((r) => !Array.isArray(r?.findings) || r.findings.some((f) => typeof f?.severity !== 'string'))) {
+    return { final_status: 'inconclusive', final_reason: '无法读取门禁账本', third_party_reviews: [] };
+  }
+  const cfgRev = state.config_snapshot?.reviewer;
+  const reviewer = cfgRev && typeof cfgRev === 'object' ? {
+    id: typeof cfgRev.id === 'string' ? cfgRev.id : '',
+    display_name: typeof cfgRev.display_name === 'string' ? cfgRev.display_name : '',
+    adapter: typeof cfgRev.adapter === 'string' ? cfgRev.adapter : '',
+    model: typeof cfgRev.model === 'string' ? cfgRev.model : null,
+    effort: typeof cfgRev.effort === 'string' ? cfgRev.effort : null,
+  } : null;
+  const summary = {
+    final_status: state.final_status,
+    snapshot_id: state.snapshot_id,
+    volume: state.volume_metrics?.volume,
+    scope: state.assessment?.scope,
+    risk: state.assessment?.risk,
+    total_score: state.assessment?.total_score,
+    gate_locked: state.gate_locked,
+    reviewer,
+  };
+  if (!detailed) return summary;
+  return {
+    ...summary,
+    final_reason: state.final_reason,
+    third_party_reviews: state.third_party_reviews.map((r) => {
+      const display = decodeReviewDisplay(r);
+      return {
+        round: r.round,
+        reviewer: r.reviewer,
+        display_name: typeof r.display_name === 'string' && r.display_name ? r.display_name : (reviewer?.id === r.reviewer ? reviewer.display_name : null),
+        model: typeof r.model === 'string' && r.model ? r.model : null,
+        effort: typeof r.effort === 'string' && r.effort ? r.effort : null,
+        snapshot_id: r.snapshot_id,
+        verdict: r.verdict,
+        summary: r.summary,
+        error_kind: r.error_kind,
+        raw_output: display.raw_output,
+        thinking: display.thinking,
+        usage: display.usage,
+        findings: r.findings.map(({ severity, issue, evidence, suggestion }) => ({ severity, issue, evidence, suggestion })),
+        rawFile: manifest.files.has(`third-party-review-${r.round}.json`) ? `third-party-review-${r.round}.json` : null,
+        logFile: manifest.files.has(`third-party-review-${r.round}.log`) ? `third-party-review-${r.round}.log` : null,
+      };
+    }),
+  };
+}
+
 function summarizeRunDir(runDir, seedMeta, appDataDir) {
   const statuses = readStatusRecordsInDir(runDir);
   if (statuses.length === 0) return null;
@@ -508,15 +634,19 @@ function pickDefinedField(key, ...objs) {
 }
 
   const startedAt = first.started_at || new Date(statuses[0].file.mtimeMs).toISOString();
+  const gateFiles = gateManifest(runDir);
   const updatedMs = Math.max(
     Date.parse(latest.finished_at || '') || 0,
     Date.parse(latest.started_at || '') || 0,
     latestFile.mtimeMs,
+    gateFiles.updatedMs,
   );
   const updatedAt = new Date(updatedMs).toISOString();
 
   return {
     id: makeRunId(`dir:${normPath(runDir)}`),
+    gate: gateSummary(gateFiles),
+    gateSignature: gateFiles.signature,
     runDir,
     workDir,
     worktreePath: pickDefinedField('worktree_path', latest, first, seedMeta),
@@ -635,8 +765,11 @@ export function discoverRuns(appDataDir, conversationId = '', workspacesInput = 
 
     const latest = confirmedSessions[confirmedSessions.length - 1];
     const st = statInfo(latest.nativeSession);
+    const gateFiles = gateManifest(seed.run_dir);
     runs.push({
       id: makeRunId(`rollout:${normPath(seed.run_dir || latest.nativeSession)}`),
+      gate: gateSummary(gateFiles),
+      gateSignature: gateFiles.signature,
       runDir: seed.run_dir,
       workDir: seed.work_dir || '',
       worktreePath: seed.worktree_path || null,
@@ -1236,6 +1369,7 @@ function buildManifestAndEtag(turnManifests, extraParts = []) {
 
 export async function readRunDetail(entry, clientEtag = '') {
   if (!entry) return { error: 'not-found' };
+  const gateFiles = gateManifest(entry.runDir);
 
   if (entry.rolloutOnly) {
     const sessions = entry.confirmedSessions || [];
@@ -1248,7 +1382,7 @@ export async function readRunDetail(entry, clientEtag = '') {
     if (resolved.length === 0) return { error: 'missing-files' };
 
     const turns = [];
-    const etagParts = [];
+    const etagParts = [gateFiles.signature];
     for (const { s, rp, st } of resolved) {
       const rollout = await parseRolloutJsonl(rp);
       if (!rollout.ok) return { error: 'read-failed', message: rollout.error };
@@ -1304,6 +1438,8 @@ export async function readRunDetail(entry, clientEtag = '') {
       etag,
       run: {
         ...entry,
+        gate: gateSummary(gateFiles, true),
+        gateSignature: gateFiles.signature,
         ...runSettingsMeta(turns, runningTurn),
         turnsCount: turns.length,
         state: runningTurn?.state || latest?.state || entry.state,
@@ -1345,7 +1481,7 @@ export async function readRunDetail(entry, clientEtag = '') {
   }
 
   // Never emit a cacheable ETag when a rollout transiently failed to read so the next poll self-heals.
-  const etag = hadRolloutReadFailure ? '' : buildManifestAndEtag(manifests, rolloutStateParts);
+  const etag = hadRolloutReadFailure ? '' : buildManifestAndEtag(manifests, [...rolloutStateParts, gateFiles.signature]);
   if (etag && clientEtag && clientEtag === etag) {
     return { unchanged: true, etag };
   }
@@ -1538,6 +1674,8 @@ export async function readRunDetail(entry, clientEtag = '') {
 
   const runMeta = {
     ...entry,
+    gate: gateSummary(gateFiles, true),
+    gateSignature: gateFiles.signature,
     ...runSettingsMeta(turns, runningTurn),
     turnsCount: turns.length,
     state: runningTurn?.state || latestLoopTurn?.state || entry.state,
@@ -1644,8 +1782,22 @@ function trimIncompleteUtf8Tail(buf, hasMoreBytes) {
 
 export async function readRawFile(entry, turnId, kind, offset = 0, limit = DEFAULT_RAW_LIMIT_BYTES) {
   if (!entry) return { error: 'run-not-found' };
-  const allowedKinds = new Set(['status', 'events', 'handoff', 'stderr', 'prompt', 'rollout']);
+  const allowedKinds = new Set(['status', 'events', 'handoff', 'stderr', 'prompt', 'rollout', 'gate', 'third_party_review', 'third_party_log']);
   if (!allowedKinds.has(kind)) return { error: 'invalid-kind' };
+
+  if (kind === 'gate' || kind === 'third_party_review' || kind === 'third_party_log') {
+    const filename = kind === 'gate' ? 'gate-state.json' : turnId;
+    const valid = kind === 'gate'
+      ? filename === 'gate-state.json'
+      : kind === 'third_party_review'
+        ? typeof filename === 'string' && REVIEW_FILE_RE.test(filename)
+        : typeof filename === 'string' && REVIEW_LOG_RE.test(filename);
+    if (!valid) return { error: 'file-not-found' };
+    const path = resolveContainedFile(entry.runDir, join(entry.runDir, filename));
+    if (!path) return { error: 'file-not-found' };
+    const range = await readTextRange(path, offset, limit);
+    return range ? { filename, path, kind, ...range } : { error: 'file-not-found' };
+  }
 
   if (kind === 'rollout') {
     let target = null;

@@ -95,6 +95,23 @@ export function validateHandoff(handoff, schema, taskKind = 'implement') {
     if ((normKind === 'plan' || normKind === 'review') && handoff.changed_files.length > 0) {
       errors.push(`Invalid handoff: TaskKind '${normKind}' is read-only but 'changed_files' is non-empty.`);
     }
+    if (normKind === 'plan' && handoff.review_responses.length) {
+      errors.push('Invalid handoff: plan requires empty review_responses.');
+    }
+    const ids = new Set();
+    for (const [i, response] of handoff.review_responses.entries()) {
+      const at = `$.review_responses[${i}]`;
+      const id = response.id.trim().toUpperCase();
+      if (!id || ids.has(id)) errors.push(`${at}.id: expected a nonblank, unique review ID.`);
+      ids.add(id);
+      if (!response.rationale.trim()) errors.push(`${at}.rationale: reason required.`);
+      if (response.stance === 'accept' && !response.applied) errors.push(`${at}: accept requires applied=true.`);
+      if (response.stance === 'reject' && response.applied) errors.push(`${at}: reject requires applied=false.`);
+      if (response.stance !== 'accept') {
+        if (!response.evidence.trim()) errors.push(`${at}.evidence: concrete evidence required.`);
+        if (!response.codex_proposal.trim()) errors.push(`${at}.codex_proposal: proposal required.`);
+      }
+    }
   }
 
   return { valid: errors.length === 0, errors };

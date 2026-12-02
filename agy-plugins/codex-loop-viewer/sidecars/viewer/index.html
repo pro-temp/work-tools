@@ -12,7 +12,8 @@
     <div class="top-left">
       <span id="live-dot" class="live-dot" title="等待连接"></span>
       <button id="active-count" type="button" class="active-badge" title="点击切换到另一个运行中的派单" hidden></button>
-      <select id="run-select" class="run-select" aria-label="选择 Codex 派单会话"></select>
+      <button id="run-select" type="button" class="run-select" popovertarget="run-list" aria-label="选择 Codex 派单会话" disabled>暂无派单</button>
+      <nav id="run-list" popover="auto" class="menu-popover run-list" aria-label="派单任务列表"></nav>
     </div>
     <div class="top-actions">
       <button id="btn-open-codex" type="button" class="btn primary" title="在 Codex 桌面端打开当前会话" disabled>Codex</button>

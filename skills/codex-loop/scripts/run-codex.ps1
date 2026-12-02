@@ -1066,22 +1066,9 @@ try {
                 $status.baseline_status_file = Join-Path $RunDir 'baseline.status.txt'
                 $status.baseline_diff_file = Join-Path $RunDir 'baseline.diff.patch'
                 $status.baseline_cached_file = Join-Path $RunDir 'baseline.cached.patch'
-                # Preserve the first-round baseline when reusing RunDir (e.g. opening a new session after active_writer).
-                $hasExistingBaseline = (Test-Path -LiteralPath $status.baseline_head_file -PathType Leaf) -and
-                    (Test-Path -LiteralPath $status.baseline_status_file -PathType Leaf) -and
-                    (Test-Path -LiteralPath $status.baseline_diff_file -PathType Leaf) -and
-                    (Test-Path -LiteralPath $status.baseline_cached_file -PathType Leaf)
-                if (-not $hasExistingBaseline) {
-                    $headSha = git rev-parse HEAD 2>$null
-                    $headOut = if ($LASTEXITCODE -eq 0 -and $headSha) { "$headSha".Trim() } else { '' }
-                    [System.IO.File]::WriteAllText($status.baseline_head_file, $headOut, $utf8NoBom)
-                    $statusLines = git status --porcelain 2>$null
-                    [System.IO.File]::WriteAllLines($status.baseline_status_file, @($statusLines), $utf8NoBom)
-                    $diffLines = git diff 2>$null
-                    [System.IO.File]::WriteAllLines($status.baseline_diff_file, @($diffLines), $utf8NoBom)
-                    $cachedLines = git diff --cached 2>$null
-                    [System.IO.File]::WriteAllLines($status.baseline_cached_file, @($cachedLines), $utf8NoBom)
-                }
+                # Capture exact Git bytes, including binary patches, and retain the original baseline on resume.
+                $baselineResult = & "$PSScriptRoot/gate-codex-loop.ps1" -Action capture-baseline -WorkDir $effectiveWorkDir -RunDir $RunDir
+                if ($LASTEXITCODE -ne 0) { throw "Unable to capture Git baseline: $baselineResult" }
             } else {
                 $status.baseline_status_file = Join-Path $RunDir 'baseline.files.txt'
                 if (-not (Test-Path -LiteralPath $status.baseline_status_file -PathType Leaf)) {

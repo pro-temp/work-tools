@@ -10,6 +10,7 @@
 
   const elApp = document.getElementById('app');
   const elSelect = document.getElementById('run-select');
+  const elRunList = document.getElementById('run-list');
   const elLiveDot = document.getElementById('live-dot');
   const elActiveCount = document.getElementById('active-count');
   const elBtnOpenCodex = document.getElementById('btn-open-codex');
@@ -158,7 +159,7 @@
   function stateLabel(st) {
     const map = {
       running: ['运行中', 'running'],
-      finished: ['已完成', 'ok'],
+      finished: ['运行结束', 'ok'],
       failed: ['失败', 'err'],
       stopped: ['已中止', 'warn'],
       interrupted: ['已中断', 'warn'],
@@ -168,7 +169,7 @@
 
   function handoffStatusLabel(st) {
     const map = {
-      done: ['done · 已交付', 'ok'],
+      done: ['done · 本轮完成', 'ok'],
       needs_input: ['needs_input · 需确认', 'warn'],
       needs_permission: ['needs_permission · 需授权', 'warn'],
     };
@@ -179,6 +180,17 @@
     if (turn.source === 'codex_desktop') return 'Codex 桌面端续聊';
     if (turn.source === 'rollout_archive') return '归档会话（Rollout）';
     return turn.mode === 'resume' ? '原会话续跑 / 打回' : '首轮派单';
+  }
+
+  function gatePill(gate) {
+    const labels = {
+      skipped_unconfigured: ['免独审·未配置', ''], skipped_low: ['免独审·低分', ''],
+      pending_score: ['待独审', 'warn'], pending_review: ['待独审', 'warn'], passed: ['独审通过', 'ok'],
+      blocked: ['独审阻塞', 'err'], inconclusive: ['独审阻塞', 'err'], needs_user: ['独审阻塞', 'warn'],
+      closed_by_user: ['人工收口', 'perm'],
+    };
+    const [label, cls] = gate && Object.hasOwn(labels, gate.final_status) ? labels[gate.final_status] : (gate ? ['独审阻塞', 'err'] : ['未记录门禁', '']);
+    return `<span class="pill gate-pill ${cls}">${label}</span>`;
   }
 
   function openAttr(key, defaultOpen) {
@@ -195,12 +207,13 @@
       elActiveCount.hidden = true;
     }
 
-    const sig = `${selectedRunId}|${runsList.map((r) => `${r.id}:${r.scope}:${r.effectiveState}:${r.subtaskId || ''}:${r.title}:${r.taskKind}:${r.updatedAt}`).join(';')}`;
+    const sig = `${selectedRunId}|${runsList.map((r) => `${r.id}:${r.scope}:${r.effectiveState}:${r.subtaskId || ''}:${r.title}:${r.taskKind}:${r.updatedAt}:${r.gateSignature}`).join(';')}`;
     if (sig === lastSelectSig) return;
     lastSelectSig = sig;
 
     if (!runsList.length) {
-      elSelect.innerHTML = '<option value="">暂无 codex-loop 派单记录</option>';
+      elSelect.textContent = '暂无 codex-loop 派单记录';
+      elRunList.replaceChildren();
       elSelect.disabled = true;
       return;
     }
@@ -214,19 +227,22 @@
     for (const g of groups) {
       const items = runsList.filter((r) => r.scope === g.key);
       if (!items.length) continue;
-      html += `<optgroup label="${esc(g.label)}">`;
+      html += `<fieldset><legend>${esc(g.label)}</legend>`;
       for (const r of items) {
         const prefix = r.effectiveState === 'running' ? '● ' : '';
         const subTag = r.subtaskId ? `[${r.subtaskId}] ` : '';
         const t = fmtDateTime(r.updatedAt);
         const label = `${prefix}${subTag}${r.title} (${r.taskKind}${t ? ` · ${t}` : ''})`;
-        const sel = r.id === selectedRunId ? ' selected' : '';
-        html += `<option value="${esc(r.id)}"${sel}>${esc(label)}</option>`;
+        const content = `<span class="choice-title">${esc(label)}</span>${gatePill(r.gate)}`;
+        const selected = r.id === selectedRunId;
+        html += `<button type="button" data-run="${esc(r.id)}" aria-current="${selected}">${content}</button>`;
+        if (selected) elSelect.innerHTML = content;
       }
-      html += '</optgroup>';
+      html += '</fieldset>';
     }
-    elSelect.innerHTML = html;
-    if (selectedRunId) elSelect.value = selectedRunId;
+    const focusedId = elRunList.contains(document.activeElement) && document.activeElement.dataset.run;
+    elRunList.innerHTML = html;
+    if (focusedId) elRunList.querySelector(`[data-run="${CSS.escape(focusedId)}"]`)?.focus();
   }
 
   function updateTopBar(run) {
@@ -444,6 +460,20 @@
     if (!h) return '';
     const [stText, stCls] = handoffStatusLabel(h.status);
 
+    const stanceLabels = { accept: 'accept · 接受', partial: 'partial · 部分接受', reject: 'reject · 拒绝' };
+    const responsesHtml = h.review_responses?.length ? `
+      <div class="handoff-section">
+        <div class="handoff-sec-title">打回质证回应（review_responses）</div>
+        ${h.review_responses.map((r) => `
+          <div class="handoff-card">
+            <div class="meta-row"><strong>${esc(r.id)}</strong><span class="pill ${r.stance === 'accept' ? 'ok' : r.stance === 'partial' ? 'warn' : 'err'}">${esc(stanceLabels[r.stance] || r.stance)}</span>
+              <span>${r.applied ? '已落地' : '未落地'}</span></div>
+            <div>理由　${esc(r.rationale)}</div>
+            ${r.evidence ? `<div>证据　${esc(r.evidence)}</div>` : ''}
+            ${r.codex_proposal ? `<div>Codex 建议　${esc(r.codex_proposal)}</div>` : ''}
+          </div>`).join('')}
+      </div>` : '';
+
     const changedFilesHtml = Array.isArray(h.changed_files) && h.changed_files.length ? `
       <div class="handoff-section">
         <div class="handoff-sec-title">改动文件（${h.changed_files.length}）</div>
@@ -535,6 +565,7 @@
           </div>
           ${h.root_cause ? `<div class="handoff-section"><div class="handoff-sec-title">Root Cause</div><pre class="verbatim prose" style="padding:0">${esc(h.root_cause)}</pre></div>` : ''}
           ${changedFilesHtml}
+          ${responsesHtml}
           ${concernsHtml}
           ${guardsHtml}
           ${verifHtml}
@@ -750,6 +781,83 @@
       </div>`;
   }
 
+  function renderReviewerModelBadge(model, effort, pillClass = 'pill xs') {
+    if (!model && !effort) return '';
+    const titleParts = [];
+    if (model) titleParts.push(`第三方模型: ${model}`);
+    if (effort) titleParts.push(`Effort: ${effort}`);
+    const title = ` title="${esc(titleParts.join(' · '))}"`;
+    const inner = model && effort
+      ? `${esc(model)}<span class="pill-sep">·</span><span class="pill-effort">${esc(effort)}</span>`
+      : esc(model || `effort ${effort}`);
+    return `<span class="${pillClass} model"${title}>${inner}</span>`;
+  }
+
+  function renderGate(run) {
+    const g = run.gate;
+    if (!g) return '';
+    const raw = (kind, file, text) => `<button type="button" class="btn xs" data-run-id="${esc(run.id)}" data-raw-turn="${esc(file)}" data-raw-kind="${kind}">${text}</button>`;
+    const scores = [['规模', g.volume, 3], ['范围', g.scope, 3], ['风险', g.risk, 4], ['总分', g.total_score, 10]]
+      .filter(([, score]) => score != null).map(([label, score, max]) => `<span>${label} <b>${esc(score)} / ${max}</b></span>`).join('');
+    const latestReview = g.third_party_reviews?.at(-1);
+    const summaryModelBadge = renderReviewerModelBadge(
+      latestReview?.model || g.reviewer?.model,
+      latestReview?.effort || g.reviewer?.effort,
+      'pill xs',
+    );
+    const key = run.id + ':gate';
+    const verdictMap = {
+      pass: ['PASS · 通过', 'ok'],
+      changes_requested: ['需修改', 'err'],
+      inconclusive: ['无定论', 'warn'],
+    };
+    const verdictMeta = (v) => (Object.hasOwn(verdictMap, v) ? verdictMap[v] : [v || '未知', 'warn']);
+    const showTopReason = g.final_reason && (!latestReview || g.final_reason !== latestReview.summary);
+    return `<details class="block gate-detail" data-key="${esc(key)}"${openAttr(key, ['blocked', 'inconclusive', 'needs_user'].includes(g.final_status))}>
+      <summary><span class="summary-label">整单独立审查${g.reviewer?.display_name ? ` · ${esc(g.reviewer.display_name)}` : ''}</span>${summaryModelBadge ? `<span class="summary-meta">${summaryModelBadge}</span>` : ''}</summary>
+      <div class="handoff-body">
+        ${scores ? `<div class="gate-scores">${scores}</div>` : ''}
+        ${g.snapshot_id ? `<div class="gate-snapshot">snapshot_id <code>${esc(g.snapshot_id)}</code></div>` : ''}
+        ${showTopReason ? `<div class="gate-summary-text">${esc(g.final_reason)}</div>` : ''}
+        ${g.third_party_reviews.map((r) => {
+          const revTitle = r.display_name && r.display_name !== r.reviewer ? `${r.display_name} (${r.reviewer})` : r.reviewer;
+          const [vText, vCls] = verdictMeta(r.verdict);
+          const modelBadge = renderReviewerModelBadge(r.model || g.reviewer?.model, r.effort || g.reviewer?.effort, 'pill xs');
+          const tok = fmtTokens(r.usage);
+          const outKey = `${run.id}:gate-r${r.round}:output`;
+          const thinkKey = `${run.id}:gate-r${r.round}:thinking`;
+          const isJsonOutput = Boolean(r.raw_output) && (/^```json\b/i.test(r.raw_output) || r.raw_output.startsWith('{'));
+          const thinkCount = r.thinking ? r.thinking.split(/\n{2,}/).filter(Boolean).length : 0;
+          return `<section class="handoff-card"><div class="meta-row">
+            <strong>第 ${esc(r.round)} 轮 · ${esc(revTitle)}</strong>
+            <span class="pill ${vCls}">${esc(vText)}</span>
+            ${r.error_kind ? `<span class="pill xs err">${esc(r.error_kind)}</span>` : ''}
+            ${modelBadge}
+            ${tok ? `<span class="meta-tok">${esc(tok)}</span>` : ''}
+            ${r.rawFile ? raw('third_party_review', r.rawFile, '审查 JSON') : ''}
+            ${r.logFile ? raw('third_party_log', r.logFile, '完整日志') : ''}</div>
+            <div class="gate-snapshot"><code>${esc(r.snapshot_id)}</code></div>
+            ${r.summary ? `<div class="gate-summary-text">${esc(r.summary)}</div>` : ''}
+            ${r.findings.map((f) => {
+              const isBlock = f.severity === 'blocking';
+              return `<div class="gate-finding">
+                <div class="meta-row"><span class="pill xs ${isBlock ? 'err' : 'warn'}">${isBlock ? 'BLOCKING' : 'ADVISORY'}</span><strong>${esc(f.issue)}</strong></div>
+                ${f.evidence ? `<div class="dim">证据：${esc(f.evidence)}</div>` : ''}
+                ${f.suggestion ? `<div>建议：${esc(f.suggestion)}</div>` : ''}
+              </div>`;
+            }).join('')}
+            ${r.thinking ? `<details class="gate-output" data-key="${esc(thinkKey)}"${openAttr(thinkKey, false)}>
+              <summary><span class="summary-label">第三方思考过程（${thinkCount} 段）</span></summary>
+              <pre class="verbatim prose compact">${esc(r.thinking)}</pre></details>` : ''}
+            ${r.raw_output ? `<details class="gate-output" data-key="${esc(outKey)}"${openAttr(outKey, !isJsonOutput)}>
+              <summary><span class="summary-label">${isJsonOutput ? '原始结构化回执' : '第三方模型输出'}</span></summary>
+              <pre class="verbatim ${isJsonOutput ? '' : 'prose '}compact">${esc(r.raw_output)}</pre></details>` : ''}
+          </section>`;
+        }).join('')}
+        <div>${raw('gate', 'gate-state.json', '查看原始门禁 JSON')}</div>
+      </div></details>`;
+  }
+
   function renderHeaderHtml(run, turnsCount) {
     const [stText, stCls] = stateLabel(run.effectiveState);
     const settings = renderModelSettings(
@@ -758,6 +866,7 @@
     const metaBadges = [
       `<span class="pill ${esc(run.taskKind)}">${esc(run.taskKind)}</span>`,
       `<span class="pill ${stCls}"${settings.stateTitle}>${esc(stText)}</span>`,
+      gatePill(run.gate),
       run.subtaskId ? `<span class="pill perm" title="${esc(run.batchId ? `批次 ${run.batchId}` : '并发子单')}">子单 ${esc(run.subtaskId)}</span>` : '',
       run.worktreePath ? `<span class="pill perm" title="${esc(`隔离 worktree: ${run.worktreePath}`)}">worktree</span>` : '',
       run.mode ? `<span class="pill perm">权限 ${esc(run.mode)}</span>` : '',
@@ -773,6 +882,7 @@
           <span class="meta-tail">${turnsCount} 轮${run.sessionId ? ` · <span class="mono">${esc(run.sessionId.slice(0, 8))}</span>` : ''}</span>
         </div>
         ${run.workDir ? `<div class="meta-path">${esc(run.workDir)}</div>` : ''}
+        ${renderGate(run)}
       </div>`;
   }
 
@@ -849,6 +959,7 @@
       const headerSig = JSON.stringify([
         run.title, run.taskKind, run.workDir, run.worktreePath, run.subtaskId, run.batchId,
         run.effectiveState, run.mode, run.model, run.effort,
+        run.gateSignature,
         run.serviceTier, run.metaSource, run.metaTurnNumber, run.sessionId, run.rolloutOnly, detail.turns.length,
       ]);
       if (headerSig !== renderedHeaderSig) {
@@ -1136,7 +1247,7 @@
   function switchSelectedRun(nextRunId) {
     selectedRunId = nextRunId;
     userPickedRun = true;
-    elSelect.value = selectedRunId;
+    renderSelect();
     // Prevent top-bar buttons from acting on the previously rendered run while the newly selected run loads.
     elBtnOpenCodex.disabled = true;
     elBtnCopyLink.disabled = true;
@@ -1153,8 +1264,13 @@
     switchSelectedRun(next.id);
   });
 
-  elSelect.addEventListener('change', () => {
-    switchSelectedRun(elSelect.value);
+  elRunList.addEventListener('click', (event) => {
+    const button = event.target.closest('button[data-run]');
+    if (button) {
+      elRunList.hidePopover();
+      switchSelectedRun(button.dataset.run);
+      elSelect.focus();
+    }
   });
 
   elBtnOpenCodex.addEventListener('click', () => {

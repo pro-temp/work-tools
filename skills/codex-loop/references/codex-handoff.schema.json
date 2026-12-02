@@ -9,6 +9,7 @@
     "root_cause",
     "changed_files",
     "guards_and_fallbacks",
+    "review_responses",
     "verification",
     "assumptions",
     "design_concerns",
@@ -54,6 +55,23 @@
           "location": { "type": "string", "description": "file:line or symbol" },
           "guard": { "type": "string", "description": "Defensive check, fallback, blocking prompt, extra request, or compat branch added" },
           "evidence": { "type": "string", "description": "Real upstream contract, reachable caller, or user flow proving why it is required (synthetic test fixtures alone are not evidence)" }
+        }
+      }
+    },
+    "review_responses": {
+      "type": "array",
+      "description": "Use [] on initial implement, review, and all plan turns. On implement/review rework or ruling turns answer each stable review ID once.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "stance", "rationale", "evidence", "codex_proposal", "applied"],
+        "properties": {
+          "id": { "type": "string", "description": "Stable review item ID, e.g. R1 or R2." },
+          "stance": { "type": "string", "enum": ["accept", "partial", "reject"] },
+          "rationale": { "type": "string", "description": "Direct reason for this stance." },
+          "evidence": { "type": "string", "description": "Concrete file:line, caller, contract or observed output. May be empty on accept when there is no new fact." },
+          "codex_proposal": { "type": "string", "description": "Alternative or recommendation on partial/reject. Use an empty string on accept." },
+          "applied": { "type": "boolean", "description": "Whether this item's code change was applied in this turn." }
         }
       }
     },

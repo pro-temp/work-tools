@@ -42,7 +42,7 @@ function safeSlug(text, fallback = 'item') {
   return cleaned || fallback;
 }
 
-function git(args, cwd, opts = {}) {
+export function git(args, cwd, opts = {}) {
   return execFileSync('git', args, {
     cwd,
     encoding: opts.encoding ?? 'utf8',
@@ -468,7 +468,7 @@ function findGitlinkPathsInRawDiff(rawBuf) {
   return gitlinks;
 }
 
-function quoteGitAlternateDir(dirPath) {
+export function quoteGitAlternateDir(dirPath) {
   // Git parses double-quoted C-escaped entries in GIT_ALTERNATE_OBJECT_DIRECTORIES so paths with ';' (win32) or ':' (POSIX) are not split.
   const escaped = String(dirPath).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
   return `"${escaped}"`;
