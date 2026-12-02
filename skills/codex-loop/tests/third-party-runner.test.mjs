@@ -1,12 +1,44 @@
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, unlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { basename, dirname, join } from 'node:path';
 import test from 'node:test';
 import { configAction } from '../scripts/lib/config.mjs';
 import { readGate } from '../scripts/lib/gate.mjs';
 import { normalizeReceipt } from '../scripts/lib/review-receipt.mjs';
 import { parseDsh, runThirdParty } from '../scripts/lib/third-party-runner.mjs';
-import { cli, pass, ready } from './fixture.mjs';
+import { cli, pass, profilePatch, ready } from './fixture.mjs';
+
+function mockDsh(dir, source) {
+  mkdirSync(dir, { recursive: true });
+  const script = join(dir, 'mock.mjs');
+  writeFileSync(script, source);
+  const windows = process.platform === 'win32';
+  const command = join(dir, windows ? 'mock dsh.cmd' : 'mock dsh');
+  writeFileSync(command, windows ? '@echo off\r\n"' + process.execPath + '" "%~dp0mock.mjs" %*\r\n' : '#!/bin/sh\nexec "' + process.execPath + '" "' + script + '" "$@"\n');
+  chmodSync(command, 0o755);
+  return command;
+}
+
+async function configureSync(f, options = {}) {
+  const trace = join(f.root, 'invocation.json');
+  const command = mockDsh(join(f.root, 'mock DSH'), `
+    import { readFileSync, writeFileSync } from 'node:fs';
+    const args = process.argv.slice(2);
+    const patches = args.filter((_, i) => args[i - 1] === '--patch');
+    const pending = JSON.parse(readFileSync(process.env.LEDGER)).third_party_reviews.at(-1);
+    writeFileSync(process.env.TRACE, JSON.stringify({ args, patches: patches.map(path => readFileSync(path, 'utf8')),
+      home: process.env.DSH_HOME, pending: [pending.model, pending.effort] }));
+    console.log(JSON.stringify({ type: 'session', sessionId: 'test' }));
+    console.log(JSON.stringify({ type: 'final', sessionId: 'test', reason: { kind: 'completed' }, text: 'VERDICT: PASS' }));
+    process.exitCode = Number(process.env.MOCK_EXIT);
+  `);
+  const settings = { ...cli, adapter: 'dsh-headless', sync_profile: 'desktop', permission_mode: 'readonly',
+    approval_policy: 'never', command, ...options,
+    extra_env: { MOCK_EXIT: '0', TRACE: trace, LEDGER: join(f.runDir, 'gate-state.json'), ...options.extra_env } };
+  await configAction('set-reviewer', { reviewer: 'audit', settings });
+  return { settings, invocation: () => JSON.parse(readFileSync(trace)) };
+}
 
 test('receipt JSON, fenced JSON, Markdown findings and contradictory / malformed results', () => {
   assert.equal(normalizeReceipt(JSON.stringify(pass)).verdict, 'pass');
@@ -36,13 +68,11 @@ test('DSH rejects incomplete, invalid or mixed-session output', () => {
 test('DSH executable with spaces receives flags and full stdin, records final event and rejects nonzero exit', async (t) => {
   const f = await ready(t);
   const dir = join(f.root, 'Program Files', 'dsh runtime');
-  mkdirSync(dir, { recursive: true });
-  const script = join(dir, 'mock.mjs');
-  writeFileSync(script, `
+  const command = mockDsh(dir, `
     import { readFileSync } from 'node:fs';
     import assert from 'node:assert/strict';
     const prompt = readFileSync(0, 'utf8');
-    assert.ok(prompt.includes(process.env.EXPECT_ID) && prompt.includes('+now changed') && prompt.includes('只读'));
+    assert.ok(prompt.includes(process.env.EXPECT_ID) && prompt.includes('+now changed') && prompt.includes('源码静态审查') && prompt.includes('严禁运行任何测试脚本'));
     assert.deepEqual(process.argv.slice(2), ['--profile','headless','--patch',process.env.PATCH,'--json','--permission-mode','readonly','--approval-policy','never','-']);
     console.log(JSON.stringify({type:'session',sessionId:'stable'}));
     console.log(JSON.stringify({type:'thinking',text:'checking caller contracts'}));
@@ -50,10 +80,6 @@ test('DSH executable with spaces receives flags and full stdin, records final ev
     console.log(JSON.stringify({type:'final',sessionId:'stable',reason:{kind:'completed'},text:'VERDICT: PASS\\nClean diff.'}));
     process.exitCode = Number(process.env.EXIT);
   `);
-  const windows = process.platform === 'win32';
-  const command = join(dir, windows ? 'mock dsh.cmd' : 'mock dsh');
-  writeFileSync(command, windows ? '@echo off\r\n"' + process.execPath + '" "%~dp0mock.mjs" %*\r\n' : '#!/bin/sh\nexec "' + process.execPath + '" "' + script + '" "$@"\n');
-  chmodSync(command, 0o755);
   const patch = join(dir, 'read only.yml');
   writeFileSync(patch, '- id: agent-default-model\n  config:\n    provider: magpie\n    model: workbuddy/deepseek-v4.1-flash\n    reasoningEffort: max\n');
   const settings = { ...cli, adapter: 'dsh-headless', command, patch_file: patch, permission_mode: 'readonly', approval_policy: 'never',
@@ -71,6 +97,127 @@ test('DSH executable with spaces receives flags and full stdin, records final ev
   await configAction('set-reviewer', { reviewer: 'audit', settings });
   assert.equal((await runThirdParty(f)).error_kind, 'process_error');
   assert.equal((await f.action('finalize')).ok, false);
+});
+
+test('sync_profile forwards only the raw LLM rows before the readonly patch and refreshes every round', async (t) => {
+  const f = await ready(t);
+  const home = join(f.root, 'extra DSH home');
+  const profile = profilePatch(home);
+  const pi = ["- id: 'llm-pi-ai' # custom routes", "  name: '@deepseek-ai/dsh-llm-pi-ai'", '  config:',
+    '    providers:', '      magpie:', '        models:', '          - id: workbuddy/deepseek-v4.1-flash',
+    "            alias: !!js 'ctx.route'", '        apiKey: fixture-secret', ''].join('\r\n');
+  const firstModel = ['- id: agent-default-model # magpie', '  config: # selection', "    provider: 'magpie'",
+    '    model: "workbuddy/deepseek-v4.1-flash" # selected', "    reasoningEffort: 'max'", ''].join('\r\n');
+  const native = '- id: llm-deepseek\n  disabled: false\n';
+  const account = "- id: llm-deepseek-account\n  name: '@deepseek-ai/dsh-llm-deepseek-account'\n  disabled: false";
+  const ui = '- id: ui-settings\n  config:\n    choices:\n      - id: agent-default-model\n        config:\n          model: nested\n';
+  const local = '-\n  id: local-workspace\n  config:\n    allowWrite: true\n';
+  writeFileSync(profile, '\uFEFF' + ui + pi + local + firstModel + '- insert:\n    - id: llm-deepseek\n');
+  writeFileSync(join(home, 'cordis.patch.yml'), native + ui + account);
+  const policy = join(f.root, 'readonly policy.yml');
+  const policyText = '- id: fs-sandbox\n  config:\n    permissionMode: readonly\n';
+  writeFileSync(policy, policyText);
+  const { invocation } = await configureSync(f, { patch_file: policy, extra_env: { DSH_HOME: home } });
+  const first = await runThirdParty(f);
+  assert.equal(first.verdict, 'pass', first.summary);
+  assert.deepEqual([first.model, first.effort], ['workbuddy/deepseek-v4.1-flash', 'max']);
+  const call = invocation();
+  const overlay = call.args[3];
+  assert.equal(call.home, home);
+  assert.deepEqual(call.args, ['--profile', 'headless', '--patch', overlay, '--patch', policy, '--json',
+    '--permission-mode', 'readonly', '--approval-policy', 'never', '-']);
+  assert.deepEqual(call.patches, [pi + firstModel + native + account + '\n', policyText]);
+  assert.deepEqual(call.pending, [first.model, first.effort]);
+  assert.equal(dirname(dirname(overlay)), realpathSync(tmpdir()));
+  assert.match(basename(dirname(overlay)), /^codex-loop-dsh-/);
+  assert.equal(existsSync(dirname(overlay)), false);
+  const secondModel = "- id: 'agent-default-model' # changed in Desktop\n  config:\n    provider: magpie\n    model: second#route\n";
+  writeFileSync(profile, pi + secondModel);
+  const second = await runThirdParty(f);
+  assert.equal(second.verdict, 'pass', second.summary);
+  assert.deepEqual([second.model, second.effort], ['second#route', null]);
+  assert.deepEqual(invocation().pending, ['second#route', null]);
+  assert.equal(invocation().patches[0], pi + secondModel + native + account + '\n');
+  assert.equal(existsSync(dirname(invocation().args[3])), false);
+  assert.deepEqual(readGate(f.runDir).third_party_reviews, [first, second]);
+  for (const name of readdirSync(f.runDir)) {
+    assert.doesNotMatch(name, /overlay|cordis|\.yml$/);
+    assert.doesNotMatch(readFileSync(join(f.runDir, name), 'utf8'), /fixture-secret/);
+  }
+});
+
+test('home overrides the complete sync config; a disabled-only home row preserves the desktop selection', async (t) => {
+  const f = await ready(t);
+  const home = process.env.DSH_HOME;
+  const desktop = '- id: agent-default-model\n  config:\n    provider: test\n    model: desktop\n    reasoningEffort: max\n';
+  writeFileSync(profilePatch(home), desktop);
+  const homeFile = join(home, 'cordis.patch.yml');
+  const override = '- id: agent-default-model\n  config:\n    provider: test\n    model: home\n';
+  writeFileSync(homeFile, override);
+  const { settings, invocation } = await configureSync(f, { extra_env: { DSH_HOME: '   ' } });
+  const first = await runThirdParty(f);
+  assert.deepEqual([first.verdict, first.model, first.effort], ['pass', 'home', null]);
+  assert.deepEqual(invocation().patches, [desktop + override]);
+  assert.equal(invocation().home, home);
+  const disabledOnly = '- id: agent-default-model\n  disabled: false\n';
+  writeFileSync(homeFile, disabledOnly);
+  settings.extra_env.MOCK_EXIT = '7';
+  await configAction('set-reviewer', { reviewer: 'audit', settings });
+  const second = await runThirdParty(f);
+  assert.deepEqual([second.error_kind, second.model, second.effort], ['process_error', 'desktop', 'max']);
+  assert.deepEqual(invocation().patches, [desktop + disabledOnly]);
+  assert.equal(existsSync(dirname(invocation().args[3])), false);
+});
+
+test('reviewer patch replaces config, then explicit reviewer and invocation metadata take precedence', async (t) => {
+  const f = await ready(t);
+  writeFileSync(profilePatch(process.env.DSH_HOME), '- id: agent-default-model\n  config:\n    model: desktop\n    reasoningEffort: max\n');
+  const policy = join(f.root, 'review.yml');
+  writeFileSync(policy, '- id: agent-default-model\n  config:\n    model: pinned\n');
+  const { settings, invocation } = await configureSync(f, { patch_file: policy });
+  const first = await runThirdParty(f);
+  assert.deepEqual([first.verdict, first.model, first.effort], ['pass', 'pinned', null]);
+  Object.assign(settings, { model: 'from-config', effort: 'high' });
+  await configAction('set-reviewer', { reviewer: 'audit', settings });
+  const second = await runThirdParty({ ...f, effort: ' low ' });
+  assert.deepEqual([second.verdict, second.model, second.effort], ['pass', 'from-config', 'low']);
+  assert.deepEqual(invocation().pending, [second.model, second.effort]);
+});
+
+test('a system temp directory inside RunDir cannot receive a provider overlay', async (t) => {
+  const f = await ready(t);
+  writeFileSync(profilePatch(process.env.DSH_HOME), '- id: llm-pi-ai\n  config:\n    apiKey: fixture-secret\n');
+  const { settings } = await configureSync(f);
+  const key = process.platform === 'win32' ? 'TEMP' : 'TMPDIR';
+  const previous = process.env[key];
+  process.env[key] = f.runDir;
+  t.after(() => {
+    if (previous === undefined) delete process.env[key];
+    else process.env[key] = previous;
+  });
+  const review = await runThirdParty(f);
+  assert.equal(review.error_kind, 'review_error');
+  assert.match(review.summary, /temporary directory outside RunDir/);
+  assert.equal(existsSync(settings.extra_env.TRACE), false);
+  assert.ok(readdirSync(f.runDir).every((name) => !name.startsWith('codex-loop-dsh-')));
+});
+
+test('no synchronized rows needs no overlay; a missing profile consumes a failed round before launch', async (t) => {
+  const f = await ready(t);
+  const desktop = profilePatch(process.env.DSH_HOME);
+  writeFileSync(desktop, '- id: ui-desktop\n  config: {}\n');
+  writeFileSync(join(process.env.DSH_HOME, 'cordis.patch.yml'), '- id: local-workspace\n  disabled: true\n');
+  const { settings, invocation } = await configureSync(f);
+  const first = await runThirdParty(f);
+  assert.deepEqual([first.verdict, first.model, first.effort], ['pass', null, null]);
+  assert.deepEqual(invocation().args, ['--profile', 'headless', '--json', '--permission-mode', 'readonly', '--approval-policy', 'never', '-']);
+  unlinkSync(desktop);
+  unlinkSync(settings.extra_env.TRACE);
+  const second = await runThirdParty(f);
+  assert.deepEqual([second.round, second.verdict, second.error_kind], [2, 'inconclusive', 'review_error']);
+  assert.ok(second.summary.includes(desktop));
+  assert.equal(existsSync(settings.extra_env.TRACE), false);
+  assert.deepEqual(readGate(f.runDir).third_party_reviews[1], second);
 });
 
 for (const mode of ['stdin', 'arg_inline', 'arg_file']) {

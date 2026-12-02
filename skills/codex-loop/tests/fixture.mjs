@@ -8,13 +8,23 @@ import { gateAction } from '../scripts/lib/gate.mjs';
 export function temporary(t) {
   const root = mkdtempSync(join(tmpdir(), 'loop review '));
   const previous = process.env.CODEX_LOOP_CONFIG;
+  const previousDshHome = process.env.DSH_HOME;
   process.env.CODEX_LOOP_CONFIG = join(root, 'config', 'config.json');
+  process.env.DSH_HOME = join(root, 'dsh home');
   t.after(() => {
     if (previous === undefined) delete process.env.CODEX_LOOP_CONFIG;
     else process.env.CODEX_LOOP_CONFIG = previous;
+    if (previousDshHome === undefined) delete process.env.DSH_HOME;
+    else process.env.DSH_HOME = previousDshHome;
     rmSync(root, { recursive: true, force: true });
   });
   return root;
+}
+
+export function profilePatch(home, profile = 'desktop') {
+  const dir = join(home, 'profiles', profile);
+  mkdirSync(dir, { recursive: true });
+  return join(dir, 'cordis.patch.yml');
 }
 
 export const cli = { enabled: true, display_name: '审查', adapter: 'cli', command: process.execPath };

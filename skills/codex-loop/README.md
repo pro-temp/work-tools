@@ -153,6 +153,7 @@ codex-loop/
     ├── add-sidebar-thread.ps1           # exec 回退引擎使用的桌面侧栏分区登记助手
     └── lib/
         ├── config.mjs / gate.mjs        # 配置契约、快照绑定和账本状态转换
+        ├── dsh-patch.mjs                # DSH 模型配置块与展示元数据解析
         ├── review-snapshot.mjs          # 私有 Git 索引、净 diff、只读指纹
         ├── third-party-runner.mjs       # 审查器调用与进程树超时回收
         ├── review-receipt.mjs           # JSON 与 Markdown 独审回执归一化
@@ -173,7 +174,7 @@ codex-loop/
 在 `scripts/` 下执行。默认配置位于 `~/.config/codex-loop/config.json`，用 `CODEX_LOOP_CONFIG` 可切换配置文件。
 
 ```powershell
-./config-codex-loop.ps1 -Action set-reviewer -Reviewer audit -ReviewerJson '{"enabled":true,"display_name":"DSH 独审","adapter":"dsh-headless"}'
+./config-codex-loop.ps1 -Action set-reviewer -Reviewer audit -ReviewerJson '{"enabled":true,"display_name":"DSH 独审","adapter":"dsh-headless","sync_profile":"desktop","patch_file":"dsh-review.patch.yml"}'
 ./config-codex-loop.ps1 -Action set-default -Reviewer audit
 ./config-codex-loop.ps1 -Action doctor
 $config = ./gate-codex-loop.ps1 -Action check-config -RunDir $run | ConvertFrom-Json
@@ -189,8 +190,8 @@ if (!$config.should_skip) {
 ./gate-codex-loop.ps1 -Action finalize -RunDir $run -WorkDir $work
 ```
 
-自然语言配置、可直接填用的 record-score 命令和复审流程见 [第三方独立审查门禁](./references/third-party-gate.md)。
+`sync_profile: "desktop"` 让每轮 DSH 独审跟随 Desktop 当前的模型、思考档位和 provider 配置。生效顺序为指定 Profile、DSH home、用户准备的只读审查补丁 `dsh-review.patch.yml`。门禁和回执从最后一个定义了 `agent-default-model.config` 的块读取模型与档位，省略档位时显示 `null`。省略 `sync_profile` 或设为 `null` 可关闭跟随。完整配置、展示值覆盖规则和复审流程见 [第三方独立审查门禁](./references/third-party-gate.md)。
 
 - **为什么实现模式默认 `-Mode yolo`**：Windows 下 Codex 的 `unelevated` 沙箱经常拦截项目内正常写/删文件，因此纯项目内作业默认使用 `yolo`，改由任务书边界 + 事后真实 `git diff` 严审兜底；涉及系统环境、全局安装或安全设置时请显式传 `-Mode auto` 或由主控报批代执行。
 - **只读模式的落盘边界**：`-TaskKind plan|review` 保证不对目标工作区写文件，但脚本仍会在 `$RunDir` 写入状态/事件日志并登记桌面侧栏。若场景严格要求本机零写入，直接在已打开的独立会话中输出文本即可。
-- **模型与思考档位**：脚本默认沿用 `~/.codex/config.toml` 配置，不硬编码单一模型。日常审查可先尝试降思考档（`-ReasoningEffort high`）或配合轻量审查模型（如 `gpt-6.2-sol`），再结合自己仓库的实测检出率与耗时校准。
+- **Codex 模型与思考档位**：`run-codex.ps1` 默认沿用 `~/.codex/config.toml` 配置。日常审查可先尝试降思考档（`-ReasoningEffort high`）或配合轻量审查模型（如 `gpt-6.2-sol`），再结合自己仓库的实测检出率与耗时校准。

@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import { configAction } from '../scripts/lib/config.mjs';
 import { gateAction, readGate } from '../scripts/lib/gate.mjs';
 import { computeSnapshot, volumeScore, workspaceFingerprint } from '../scripts/lib/review-snapshot.mjs';
-import { assessment, change, cli, pass, ready, repo, temporary } from './fixture.mjs';
+import { assessment, change, cli, pass, profilePatch, ready, repo, temporary } from './fixture.mjs';
 
 test('unconfigured / disabled needs neither a Git root nor an assessor or executable', async (t) => {
   const root = temporary(t);
@@ -22,6 +22,42 @@ test('unconfigured / disabled needs neither a Git root nor an assessor or execut
   await configAction('enable-reviewer', { reviewer: 'A' });
   await configAction('set-gate', { gate: { enabled: false } });
   assert.equal((await gateAction('check-config', { runDir })).should_skip, true);
+});
+
+test('check-config refreshes DSH model and effort from whole configs and keeps the locked reviewer and score', async (t) => {
+  const f = repo(t);
+  const home = join(f.root, 'reviewer home');
+  const desktop = profilePatch(home);
+  const shared = join(home, 'cordis.patch.yml');
+  const policy = join(f.root, 'readonly.yml');
+  writeFileSync(policy, '- id: fs-sandbox\n  disabled: false\n');
+  const reviewer = { ...cli, adapter: 'dsh-headless', sync_profile: 'desktop', patch_file: policy, extra_env: { DSH_HOME: home } };
+  await configAction('set-reviewer', { reviewer: 'audit', settings: reviewer });
+  const check = async (model, effort) => {
+    const result = await f.action('check-config');
+    const expected = { id: 'audit', display_name: cli.display_name, adapter: reviewer.adapter, model, effort };
+    assert.deepEqual(result.config_snapshot.reviewer, expected);
+    assert.deepEqual(readGate(f.runDir).config_snapshot.reviewer, expected);
+  };
+  await check(null, null);
+  writeFileSync(desktop, '- id: agent-default-model # desktop\n  config:\n    model: first\n    reasoningEffort: max\n');
+  await check('first', 'max');
+  f.write('tracked', 'change\n');
+  const { snapshot_id } = await f.action('snapshot');
+  const score = await f.action('record-score', { snapshotId: snapshot_id, assessment });
+  writeFileSync(desktop, '- id: agent-default-model\n  config:\n    model: second\n');
+  await check('second', null);
+  writeFileSync(desktop, '- id: agent-default-model\n  config:\n    model: second\n    reasoningEffort: high\n');
+  writeFileSync(shared, '- id: agent-default-model\n  config:\n    model: home\n');
+  await check('home', null);
+  writeFileSync(shared, '- id: agent-default-model\n  disabled: false\n');
+  await check('second', 'high');
+  writeFileSync(policy, '- id: agent-default-model\n  config:\n    model: pinned\n');
+  await check('pinned', null);
+  unlinkSync(desktop);
+  await check(null, null);
+  assert.equal(readGate(f.runDir).gate_locked, true);
+  assert.deepEqual(readGate(f.runDir).assessment, score);
 });
 
 test('snapshot replays the staged then unstaged baseline, includes committed, staged, new and binary edits, leaves real index unchanged', (t) => {

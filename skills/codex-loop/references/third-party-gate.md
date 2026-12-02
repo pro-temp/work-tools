@@ -15,7 +15,8 @@
   "third_party_reviewers": {
     "default": "independent",
     "reviewers": {
-      "independent": { "enabled": true, "display_name": "独立复核", "adapter": "dsh-headless" }
+      "independent": { "enabled": true, "display_name": "独立复核", "adapter": "dsh-headless",
+        "sync_profile": "desktop", "patch_file": "dsh-review.patch.yml" }
     }
   }
 }
@@ -26,14 +27,26 @@
 ```powershell
 ./config-codex-loop.ps1 -Action show
 ./config-codex-loop.ps1 -Action set-gate -Threshold 7 -HighRiskFloor 3 -AssessorModel flash
-./config-codex-loop.ps1 -Action set-reviewer -Reviewer independent -ReviewerJson '{"enabled":true,"display_name":"独立复核","adapter":"dsh-headless"}'
+./config-codex-loop.ps1 -Action set-reviewer -Reviewer independent -ReviewerJson '{"enabled":true,"display_name":"独立复核","adapter":"dsh-headless","sync_profile":"desktop","patch_file":"dsh-review.patch.yml"}'
 ./config-codex-loop.ps1 -Action set-default -Reviewer independent
 ./config-codex-loop.ps1 -Action disable-reviewer -Reviewer independent
 ./config-codex-loop.ps1 -Action enable-reviewer -Reviewer independent
 ./config-codex-loop.ps1 -Action doctor
 ```
 
-DSH 使用 `--profile headless`（可选 `--patch <path>` 必须位于 launcher 参数区）接 `--json` 与 stdin，支持 `permission_mode`、`approval_policy` 与可选 `model`、`effort`（供侧栏 Viewer 展示；DSH 未显式配置时可从 `patch_file` 的 `agent-default-model` 自动提取）。配置可执行文件，或由脚本探测 PATH 和 Windows 安装目录。doctor 检查文件存在性。权限、patch 内容及 headless 凭据由主控核对，切勿把身份配置放入 RunDir。CLI 设置 command、args_template 与 prompt_delivery，可选 model、effort、timeout_sec（默认 null，不设总时长硬超时；仅在显式配置正整数秒时启用超时杀进程树）、extra_env、notes。相对命令路径和 patch 路径相对于配置文件。原生程序参数逐个传递。对 Windows 批处理使用 stdin 或 arg_file 投递多行提示，批处理不能可靠传递带引号、换行或变量展开符的任意文本。
+### DSH 模型跟随与只读审查
+
+DSH 始终以 `--profile headless` 启动，支持 `permission_mode`、`approval_policy` 和可选的只读审查补丁 `patch_file`。示例中的 `dsh-review.patch.yml` 是用户预先准备的文件，相对路径以 codex-loop 配置文件所在目录为准。可执行文件可由 `command` 指定，也可从 PATH 或 Windows 安装目录探测。
+
+- `sync_profile: "desktop"` 让独审在每次启动时读取 Desktop 的选择。也可以填写其他单段 Profile 名，允许英文字母、数字、点、下划线和连字符，排除 `.` 与 `..`。省略或设为 `null` 即关闭同步。DSH 主目录依次取非空白的 `extra_env.DSH_HOME`、进程的 `DSH_HOME`、默认目录 `~/.dsh`。
+- 启用同步时，从低到高依次应用 `$DSH_HOME/profiles/<sync_profile>/cordis.patch.yml`、可选的 `$DSH_HOME/cordis.patch.yml`、审查者的 `patch_file`。前两层只复制 `@deepseek-ai/dsh-base` 的 `agent-default-model`、`llm-pi-ai`、`llm-deepseek` 和 `llm-deepseek-account` 四个顶层配置块。DSH 原本先加载 home，再加载命令行补丁，因此临时 overlay 按 Profile、home 的顺序重放这些块。嵌套模型列表、注释与 `!!js` 保留原文。
+- 有同步块时，启动参数为 `--profile headless --patch <tempOverlay> --patch <patch_file> --json`，随后传权限参数并从 stdin 读提示。两层都没有同步块时省略第一个 `--patch`，未配置审查补丁时省略第二个。临时文件只写入系统临时目录，进程结束后清理。审查补丁最后生效，主控在该文件与 headless 预设中核对沙箱、工具权限和凭据配置。
+- 每层的 `agent-default-model.config` 整体覆盖前一层，其中 `model` 用于展示模型，`reasoningEffort` 用于展示档位。新配置省略档位时显示 `null`，仅修改 `disabled` 时沿用已有选择。回执的展示值逐字段优先取本轮 `-Model`、`-Effort`，其次取审查者的 `model`、`effort`，最后取补丁解析值。关闭同步时，补丁元数据只从 `patch_file` 提取。已有固定模型配置要改为跟随 Desktop 时，把审查补丁中的固定模型块移除，保留只读策略，并清除显式展示值。
+- `doctor` 只读检查同步文件和审查补丁，返回 `sync_profile`、`sync_patch`、当前模型与档位。同步文件不可读时，`doctor` 标为不可用，`check-config` 仍可查询，缺少显式展示值的字段为 `null`。实际送审会记录 `inconclusive / review_error`。`check-config` 更新 Viewer 读取的 `gate-state.json`，每轮回执保留送审当时的值。
+
+### CLI 适配器
+
+CLI 设置 command、args_template 与 prompt_delivery，可选 model、effort、timeout_sec（默认 null，仅在显式配置正整数秒时启用超时杀进程树）、extra_env、notes。相对命令路径以配置文件所在目录为准。原生程序参数逐个传递。对 Windows 批处理使用 stdin 或 arg_file 投递多行提示，批处理不能可靠传递带引号、换行或变量展开符的任意文本。
 
 | CLI 投递 | 配置 |
 | --- | --- |
@@ -79,14 +92,14 @@ $a = '{"scope":2,"risk":3,"confidence":"high","inconclusive":false,"rationale":"
 
 ## 送审、反证与交付
 
-运行 `run-third-party-review.ps1 -WorkDir $work -RunDir $run -SnapshotId $s.snapshot_id -Task $goal`。送审材料控制在验收目标、净 diff、源码与必要实测，保留旧版本结论绑定的 snapshot_id。中性送审模板：
+运行 `run-third-party-review.ps1 -WorkDir $work -RunDir $run -SnapshotId $s.snapshot_id -Task $goal`。独立审查只做只读源码静态核验，不运行测试、构建或验证脚本；送审材料控制在验收目标、净 diff、源码与主控已有实测结论，保留旧版本结论绑定的 snapshot_id。中性送审模板：
 
 ```text
-请独立只读审查快照 <snapshot_id>。目标 <目标及验收>。净 diff <内容>。对照现行源码和真实调用方核验。
+请独立只读静态审查快照 <snapshot_id>。目标 <目标及验收>。净 diff <内容>。仅对照现行源码、真实调用方与已有实测结论核验，不要运行测试脚本、构建或验证命令。
 每条发现给出位置、可达操作、错误后果、修法与验证。实证违反现行契约标 blocking，风格或扩边界建议标 advisory。
 输出 {"verdict":"PASS","summary":"结论","findings":[]} 或逐项 {severity,issue,evidence,suggestion}。
 也可输出 VERDICT: PASS | CHANGES_REQUESTED | INCONCLUSIVE（只选一项），逐行 [BLOCKING] / [ADVISORY]。
-PASS 须无阻断，CHANGES_REQUESTED 须有阻断。证据不足说明缺口。请勿写入、暂存或提交。
+PASS 须无阻断，CHANGES_REQUESTED 须有阻断。证据不足说明缺口。请勿运行测试或修改工作区（写入、暂存、提交）。
 ```
 
 1. 主控独立复核每个 [BLOCKING] 的源码、调用路径与复现。成立就修复并跑验收，再 snapshot。代码有变，原 PASS 即失效。对不成立的结论，保留原回执，在 `-Appeal` 中逐项列出引用、反证及复验方法，连同当前快照请独审者重新裁定。复审明确说明前一轮每项阻断如何解决或撤回。纯建议不拦截。

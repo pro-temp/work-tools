@@ -1,6 +1,7 @@
 import { accessSync, constants, statSync, unlinkSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, dirname, extname, isAbsolute, join, resolve } from 'node:path';
+import { readDshPatches } from './dsh-patch.mjs';
 import { isMainModule } from './slots.mjs';
 import { jsonCli, readOptional, withFileLock, writeJson } from './review-io.mjs';
 
@@ -37,7 +38,7 @@ function validateConfig(value) {
   for (const [id, r] of Object.entries(group.reviewers)) {
     check(nonblank(id), 'Reviewer ID is required');
     fields(r, ['enabled', 'display_name', 'adapter', 'command', 'args_template', 'prompt_delivery', 'permission_mode',
-      'approval_policy', 'patch_file', 'model', 'effort', 'server_name', 'tool_name', 'timeout_sec', 'extra_env', 'notes'], id);
+      'approval_policy', 'patch_file', 'sync_profile', 'model', 'effort', 'server_name', 'tool_name', 'timeout_sec', 'extra_env', 'notes'], id);
     check(typeof r.enabled === 'boolean' && nonblank(r.display_name), `${id}: enabled and display_name required`);
     check(['cli', 'dsh-headless', 'mcp'].includes(r.adapter), `${id}: unknown adapter`);
     for (const key of ['command', 'server_name', 'tool_name']) {
@@ -46,6 +47,8 @@ function validateConfig(value) {
     for (const key of ['permission_mode', 'approval_policy', 'patch_file', 'model', 'effort']) {
       if (key in r) check(r[key] === null || nonblank(r[key]), `${id}: invalid ${key}`);
     }
+    if (r.sync_profile != null) check(typeof r.sync_profile === 'string' && /^[A-Za-z0-9._-]+$/.test(r.sync_profile)
+      && r.sync_profile !== '.' && r.sync_profile !== '..', `${id}: invalid sync_profile`);
     if ('notes' in r) check(typeof r.notes === 'string', `${id}: invalid notes`);
     if ('timeout_sec' in r) check(r.timeout_sec === null || (Number.isInteger(r.timeout_sec) && r.timeout_sec > 0 && r.timeout_sec * 1000 <= 2147483647), `${id}: invalid timeout_sec`);
     if ('extra_env' in r) check(isRecord(r.extra_env) && Object.entries(r.extra_env).every(([k, v]) =>
@@ -109,13 +112,24 @@ export function reviewerPatch(reviewer) {
   return reviewer.patch_file ? resolve(dirname(configPath()), reviewer.patch_file) : null;
 }
 
+export function reviewerSettings(reviewer) {
+  const patch = reviewerPatch(reviewer);
+  const dsh = reviewer.adapter === 'dsh-headless' ? readDshPatches(reviewer, patch) : {};
+  return { patch, dsh, metadata: { model: reviewer.model ?? dsh.model ?? null, effort: reviewer.effort ?? dsh.effort ?? null } };
+}
+
 function doctor(config) {
   const reviewers = Object.entries(config.third_party_reviewers.reviewers).map(([id, r]) => {
     const command = r.adapter === 'mcp' ? null : reviewerCommand(r);
+    const available = r.adapter === 'mcp' ? nonblank(r.server_name) && nonblank(r.tool_name) : command !== null;
+    const info = { id, enabled: r.enabled, adapter: r.adapter, command };
+    if (r.adapter === 'dsh-headless' && r.sync_profile) {
+      const { patch, dsh, metadata } = reviewerSettings(r);
+      return { ...info, patch, sync_profile: r.sync_profile, sync_patch: dsh.syncPatch, ...metadata, available: available && !dsh.error };
+    }
     const patch = reviewerPatch(r);
     const patchExists = patch === null || statSync(patch, { throwIfNoEntry: false })?.isFile() === true;
-    const available = r.adapter === 'mcp' ? nonblank(r.server_name) && nonblank(r.tool_name) : command !== null;
-    return { id, enabled: r.enabled, adapter: r.adapter, command, patch, available: available && patchExists };
+    return { ...info, patch, available: available && patchExists };
   });
   return { ok: reviewers.every((r) => !r.enabled || r.available), configured: config.configured, reviewers,
     reminders: ['使用只读预设，核对 headless profile 和 patch 的工具权限。', '由本机预先配置凭据，doctor 不调用模型。MCP 连接由主控检查。'] };

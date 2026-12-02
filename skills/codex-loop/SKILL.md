@@ -211,7 +211,7 @@ pwsh -NoProfile -File "<skill-dir>\scripts\run-codex.ps1" `
 
 闭环产生代码改动且主控与 Codex 均通过后，先运行 `gate-codex-loop.ps1 -Action check-config -RunDir $RunDir`。未启用审查者时直接记录免审，跳过 diff 导出、评分子代理与外部调用。多 worktree 在主仓集成验证通过后，基于主仓首轮基线用 `-MultiWorktree` 统一评一次。
 
-已有启用配置时导出净 diff。干净只读轻量子代理评范围和风险，脚本合计 10 分。达到阈值或触及实际高风险路径时锁定门禁。修复后用最新快照复审，交付前执行 `finalize -WorkDir`。证据不足、无法消解的边界争议、篡改或两轮独审后仍阻塞时交用户裁决。命令、模板及复审协议见 [third-party-gate.md](./references/third-party-gate.md)。
+已有启用配置时导出净 diff。干净只读轻量子代理评范围和风险，脚本合计 10 分。达到阈值或触及实际高风险路径时锁定门禁；独立审查只做只读源码静态核验，不运行测试脚本。修复后用最新快照复审，交付前执行 `finalize -WorkDir`。证据不足、无法消解的边界争议、篡改或两轮独审后仍阻塞时交用户裁决。命令、模板及复审协议见 [third-party-gate.md](./references/third-party-gate.md)。
 
 ### 5. 终验与干净交付
 

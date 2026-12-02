@@ -3,7 +3,8 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { configAction, configPath, defaultGate, readConfig, selectedReviewer } from '../scripts/lib/config.mjs';
-import { cli, temporary } from './fixture.mjs';
+import { readDshPatches } from '../scripts/lib/dsh-patch.mjs';
+import { cli, profilePatch, temporary } from './fixture.mjs';
 
 test('absent config, atomic edits, default selection, enable/disable, remove and clear', async (t) => {
   temporary(t);
@@ -70,6 +71,78 @@ test('dsh-headless without a command resolves the PATH executable without runnin
   const doctor = await configAction('doctor', {});
   assert.equal(doctor.ok, true);
   assert.equal(doctor.reviewers[0].command.toLowerCase(), path.toLowerCase());
+});
+
+test('sync_profile accepts one safe profile name, null or omission', async (t) => {
+  temporary(t);
+  const dsh = { ...cli, adapter: 'dsh-headless' };
+  const set = (settings) => configAction('set-reviewer', { reviewer: 'dsh', settings });
+  for (const settings of [dsh, { ...dsh, sync_profile: null }, { ...dsh, sync_profile: 'dev-1.team_A' }]) {
+    await set(settings);
+    assert.deepEqual(readConfig().third_party_reviewers.reviewers.dsh, settings);
+  }
+  for (const sync_profile of [42, false, {}, '', ' ', '.', '..', '../desktop', 'a/b', 'a\\b', 'C:desktop', 'x#', 'desktop\n']) {
+    await assert.rejects(set({ ...dsh, sync_profile }), /invalid sync_profile/);
+  }
+});
+
+test('doctor checks the selected profile, resolves home precedence and only exposes review metadata', async (t) => {
+  const root = temporary(t);
+  const inherited = profilePatch(process.env.DSH_HOME);
+  writeFileSync(inherited, '- id: agent-default-model\n  config:\n    model: inherited\n');
+  const home = join(root, 'extra home');
+  const sync = profilePatch(home);
+  const settings = { ...cli, adapter: 'dsh-headless', sync_profile: 'desktop',
+    extra_env: { DSH_HOME: home, CREDENTIAL: 'private-env-value' } };
+  const set = () => configAction('set-reviewer', { reviewer: 'dsh', settings });
+  const doctor = () => configAction('doctor', {});
+  await set();
+  const missing = await doctor();
+  assert.equal(missing.ok, false);
+  assert.deepEqual(missing.reviewers[0], { id: 'dsh', enabled: true, adapter: 'dsh-headless', command: cli.command, patch: null,
+    sync_profile: 'desktop', sync_patch: sync, model: null, effort: null, available: false });
+  writeFileSync(sync, "- id: 'agent-default-model' # selection\n  config:\n    provider: magpie\n    model: 'desk #1'\n    reasoningEffort: max\n"
+    + '- id: llm-pi-ai\n  config:\n    apiKey: private-provider-value\n');
+  const found = await doctor();
+  assert.equal(found.ok, true);
+  assert.deepEqual(found.reviewers[0], { ...missing.reviewers[0], model: 'desk #1', effort: 'max', available: true });
+  assert.doesNotMatch(JSON.stringify(found), /private-env-value|private-provider-value|extra_env/);
+  writeFileSync(join(home, 'cordis.patch.yml'), '- id: agent-default-model\n  config:\n    model: home\n');
+  assert.deepEqual((await doctor()).reviewers[0], { ...found.reviewers[0], model: 'home', effort: null });
+  settings.patch_file = 'review.yml';
+  await set();
+  assert.equal((await doctor()).reviewers[0].available, false);
+  writeFileSync(join(dirname(configPath()), settings.patch_file), '- id: agent-default-model\n  config:\n    model: pinned\n');
+  assert.equal((await doctor()).reviewers[0].model, 'pinned');
+  settings.extra_env.DSH_HOME = '  ';
+  settings.patch_file = null;
+  await set();
+  const parent = (await doctor()).reviewers[0];
+  assert.equal(parent.sync_patch, inherited);
+  assert.equal(parent.model, 'inherited');
+});
+
+test('home-only LLM rows support quoted YAML scalars and Cordis name assertions', (t) => {
+  temporary(t);
+  const home = process.env.DSH_HOME;
+  writeFileSync(profilePatch(home), '[]\n');
+  const selection = '- "id": "agent-default-model" # home\n'
+    + '  config: {provider: \'magpie\'\'s route\', model: "m\\x23,1", reasoningEffort: max}\n';
+  writeFileSync(join(home, 'cordis.patch.yml'), selection
+    + '- id: agent-default-model\n  name: other-package\n  config: {model: ignored}\n'
+    + '- id: agent-default-model\n  insert:\n    - id: local-tool\n');
+  const { model, effort, overlay } = readDshPatches({ sync_profile: 'desktop' }, null);
+  assert.deepEqual([model, effort], ['m#,1', 'max']);
+  assert.equal(overlay, selection);
+});
+
+test('display metadata reads wrapped and block YAML strings', (t) => {
+  temporary(t);
+  writeFileSync(profilePatch(process.env.DSH_HOME), "- id: 'agent-default-model'\n\n"
+    + '  config:\n    provider: |-\n      magpie\n    model: a long provider-owned\n      model identifier\n'
+    + '    reasoningEffort: >- # picker selection\n      high\n');
+  const { model, effort } = readDshPatches({ sync_profile: 'desktop' }, null);
+  assert.deepEqual([model, effort], ['a long provider-owned model identifier', 'high']);
 });
 
 test('disabled adapter slots can be saved before wiring the executable or MCP tool', async (t) => {

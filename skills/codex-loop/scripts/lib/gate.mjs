@@ -1,5 +1,5 @@
 import { join } from 'node:path';
-import { inRange, nonblank, readConfig, selectedReviewer } from './config.mjs';
+import { inRange, nonblank, readConfig, reviewerSettings, selectedReviewer } from './config.mjs';
 import { isMainModule, writeFileAtomic } from './slots.mjs';
 import { jsonCli, readOptional, withFileLock, writeJson } from './review-io.mjs';
 import { captureBaseline, computeSnapshot, workspaceChange } from './review-snapshot.mjs';
@@ -25,10 +25,21 @@ export function saveGate(runDir, state) {
 
 function checkConfig(runDir) {
   const config = readConfig();
+  const state = runDir && readGate(runDir);
+  if (state?.gate_locked) {
+    const pinned = state.config_snapshot.reviewer;
+    const current = config.third_party_reviewers.reviewers[pinned.id];
+    if (pinned.adapter === 'dsh-headless' && current?.adapter === 'dsh-headless' && current.sync_profile) {
+      const { metadata } = reviewerSettings(current);
+      if (pinned.model !== metadata.model || pinned.effort !== metadata.effort) {
+        Object.assign(pinned, metadata);
+        saveGate(runDir, state);
+      }
+    }
+    return { should_skip: false, reason: 'gate_locked', config_snapshot: state.config_snapshot };
+  }
   const id = selectedReviewer(config);
   const skip = !config.risk_gate.enabled || id === null;
-  const state = runDir && readGate(runDir);
-  if (state?.gate_locked) return { should_skip: false, reason: 'gate_locked', config_snapshot: state.config_snapshot };
   const reviewer = config.third_party_reviewers.reviewers[id];
   const config_snapshot = {
     risk_gate: config.risk_gate,
@@ -36,8 +47,7 @@ function checkConfig(runDir) {
       id,
       display_name: reviewer.display_name,
       adapter: reviewer.adapter,
-      model: reviewer.model ?? null,
-      effort: reviewer.effort ?? null,
+      ...reviewerSettings(reviewer).metadata,
     },
   };
   if (runDir) {
