@@ -12,46 +12,36 @@
 
 `should_skip: true` 时账本记录 `skipped_unconfigured`，跳过补丁、评分与审查。禁用 risk_gate 同样免审，具体原因保存在 final_reason。默认审查者启用时优先使用，否则选择配置中的第一个启用者。已锁定的门禁继续锁定，修改配置不能免除本单复审。
 
-管理命令读取 `CODEX_LOOP_CONFIG` 指定的文件，默认 `~/.config/codex-loop/config.json`，UTF-8 JSON、临时文件同目录 rename。文件缺失表示未配置，损坏或结构非法会报告错误。配置示例：
+管理命令读取 `CODEX_LOOP_CONFIG` 指定的文件，默认 `~/.config/codex-loop/config.json`，UTF-8 JSON、临时文件同目录 rename。文件缺失表示未配置，损坏或结构非法会报告错误。下例假定本机只读包装程序 `review-agent review` 从 stdin 读取提示，支持 `--model` 和 `--effort`。将程序名和参数换成本机实际入口。
 
 ```json
 {
   "version": 1,
+  "max_concurrency": 4,
   "risk_gate": { "enabled": true, "threshold": 6, "high_risk_floor": 3, "assessor_model": "flash" },
   "third_party_reviewers": {
     "default": "independent",
     "reviewers": {
-      "independent": { "enabled": true, "display_name": "独立复核", "adapter": "dsh-headless",
-        "sync_profile": "desktop", "patch_file": "dsh-review.patch.yml" }
+      "independent": { "enabled": true, "display_name": "独立复核", "adapter": "cli",
+        "command": "review-agent", "args_template": ["review"], "prompt_delivery": "stdin",
+        "model_args": ["--model", "{model}"], "effort_args": ["--effort", "{effort}"] }
     }
   }
 }
 ```
 
-自然语言例：“通过 codex-loop 把独审阈值改为 7”“停用 independent”“把 audit 设为默认”。主控先 show 定位目标，根据用户授权只更改相应字段，运行 doctor 核对可执行文件、patch 与只读预设。set-reviewer 替换指定 ID 的整条配置，编辑已有条目时保留其他设置。需删除某项时使用 remove-reviewer，明确清空整份配置时才使用 clear。凭据由用户在本机提供，反馈配置时省略 extra_env 值和含密钥的参数。
+自然语言例：“通过 codex-loop 把并发数改成 6”“通过 codex-loop 把独审阈值改为 7”“停用 independent”“把 audit 设为默认”。主控先 show 定位目标，根据用户授权只更改相应字段，运行 doctor 核对本机可执行文件与配置的可用性。`max_concurrency` 默认 `4`，可省略以沿用默认值；仅设置并发上限不会启用第三方审查。set-reviewer 替换指定 ID 的整条配置，编辑已有条目时保留其他设置。需删除某项时使用 remove-reviewer，明确清空整份配置时才使用 clear。凭据由用户在本机提供，反馈配置时省略 extra_env 值和含密钥的参数。
 
 ```powershell
 ./config-codex-loop.ps1 -Action show
+./config-codex-loop.ps1 -Action set-concurrency -MaxConcurrency 6
 ./config-codex-loop.ps1 -Action set-gate -Threshold 7 -HighRiskFloor 3 -AssessorModel flash
-./config-codex-loop.ps1 -Action set-reviewer -Reviewer independent -ReviewerJson '{"enabled":true,"display_name":"独立复核","adapter":"dsh-headless","sync_profile":"desktop","patch_file":"dsh-review.patch.yml"}'
+./config-codex-loop.ps1 -Action set-reviewer -Reviewer independent -ReviewerJson '{"enabled":true,"display_name":"独立复核","adapter":"cli","command":"review-agent","args_template":["review"],"prompt_delivery":"stdin","model_args":["--model","{model}"],"effort_args":["--effort","{effort}"]}'
 ./config-codex-loop.ps1 -Action set-default -Reviewer independent
 ./config-codex-loop.ps1 -Action disable-reviewer -Reviewer independent
 ./config-codex-loop.ps1 -Action enable-reviewer -Reviewer independent
 ./config-codex-loop.ps1 -Action doctor
 ```
-
-### DSH 模型跟随与只读审查
-
-DSH 始终以 `--profile headless` 启动，支持 `permission_mode`、`approval_policy` 和可选的只读审查补丁 `patch_file`。示例中的 `dsh-review.patch.yml` 是用户预先准备的文件，相对路径以 codex-loop 配置文件所在目录为准。可执行文件可由 `command` 指定，也可从 PATH 或 Windows 安装目录探测。
-
-- `sync_profile: "desktop"` 让独审在每次启动时读取 Desktop 的选择。也可以填写其他单段 Profile 名，允许英文字母、数字、点、下划线和连字符，排除 `.` 与 `..`。省略或设为 `null` 即关闭同步。DSH 主目录依次取非空白的 `extra_env.DSH_HOME`、进程的 `DSH_HOME`、默认目录 `~/.dsh`。
-- 同步层按顺序读取 `$DSH_HOME/profiles/<sync_profile>/cordis.patch.yml` 和可选的 `$DSH_HOME/cordis.patch.yml`，重放其中 `@deepseek-ai/dsh-base` 的 `agent-default-model`、`llm-pi-ai`、`llm-deepseek`、`llm-deepseek-account` 顶层块。嵌套模型列表、注释与 `!!js` 保留原文。
-- `--profile headless` 之后依次传入同步 overlay、`patch_file`、显式模型覆写的 `--patch`，随后传 `--json`、权限参数和 `-`。每层按需添加。同步和覆写文件放在 RunDir 之外的同一系统临时目录，运行结束后清理。
-- 显式覆写 DSH 模型或档位时，运行时补丁必须同时包含 `provider` 和 `model`。模型和档位逐字段取值，本轮 `-Model` / `-Effort` 优先，其次是 `reviewer.model` / `reviewer.effort`，最后取有效模型块中的值。`provider` 取自同步层或审查补丁中最后一个定义了 `agent-default-model.config` 的块。Cordis 整块替换 config，仅改 `disabled` 的行沿用已有选择。关闭同步时只从 `patch_file` 读取模型块。
-- 例如 Desktop 已选择 provider 和 model，审查补丁只调整工具时，传 `-Effort low` 会保留这两个值，并将 `reasoningEffort` 设为 `low`。显式覆写时缺少 provider 或 model，本轮在启动前记为 `inconclusive / review_error`。通过 `sync_profile` 或 `patch_file` 提供 provider，模型也可通过 `-Model` 或 `reviewer.model` 指定。
-- 四个覆写参数均未设置时沿用原有启动参数。要完全跟随 Desktop，请清除显式模型与档位，并移除审查补丁中的固定模型块。`doctor` 只读检查同步文件和审查补丁并返回配置值。同步文件不可读时标为不可用，实际送审记为 `review_error`。`check-config` 更新 Viewer 使用的账本，每轮回执保留当次送审值。
-
-为减少静态审查的无关调用，建议在本机 `dsh-review.patch.yml` 中按实际条目 ID 设置 `disabled: true`，关闭 `session-title-llm`、`tool-todo`、`tool-goal`、`goal`、`goal-round-driver`、`command-goal`、`tool-web`、`web*`、`tool-subagent*`、`tool-agent-team`、`tool-workflow`、`workflow-ptc`。带星号的名称表示一组 ID，写补丁时逐个列出。保留 `tool-pwsh`、`tool-jobs`、`skill` / `tool-skill`。主控在审查补丁与 headless 预设中核对只读工具权限。
 
 ### CLI 适配器
 
@@ -63,9 +53,28 @@ CLI 设置 command、args_template 与 prompt_delivery，可选 model、effort�
 | arg_file | 在参数模板放 `{prompt_file}`，UTF-8 提示文件运行后清理。 |
 | arg_inline | 在参数模板放 `{prompt}`，包括空格、换行的完整提示作为一个参数传给原生程序。 |
 
-模板也可使用 `{workdir}`、`{diff_file}`。MCP 预留 server_name 和 tool_name，runner 返回 `adapter_handled_by_coordinator: true`、快照 ID 与中性提示。主控只读调用指定工具，把回执交给 record-review，脚本对账工作区指纹。工具故障也要记 INCONCLUSIVE。
+`args_template` 保留每个参数的边界，只展开 `{workdir}`、`{diff_file}`、`{prompt_file}`、`{prompt}`。`{model}` 和 `{effort}` 在这个模板中保留字面值。
 
-未接线的 CLI 或 MCP 可先保存为 `enabled: false`。启用 CLI 前须配置命令，启用 MCP 前须配置服务和工具名。
+`model_args` 与 `effort_args` 各自接受一组非空字符串，至少一项含对应的 `{model}` 或 `{effort}`。模型和档位分别取本轮非空的 `-Model`、`-Effort`，否则取配置的 `model`、`effort`，并去除首尾空白。有值且配置了绑定时，先加入模型组、再加入档位组。两组位于模板末尾，遇到模板中第一个独立的 `--` 时插在它之前。例如模板 `["review","--","{prompt}"]` 配合示例绑定会得到 `review --model M --effort E -- <完整提示>`。
+
+显式传入非空 `-Model` 或 `-Effort` 时，缺少对应绑定会在启动前记为 `inconclusive / review_error`，提示缺少的字段，并占用本轮。旧 CLI 仅将 `model`、`effort` 用作展示标签时，省略本轮覆写即可照常运行。v1 原有跨适配器字段继续按旧规则校验，已有补丁路径仍由 doctor 检查。两项新绑定仅适用于 CLI。
+
+**对接已有 Agent**。为审查进程配置只读工具权限，让 stdout 返回审查正文。最短有效结果是 `VERDICT: PASS` 或 `{"verdict":"PASS","findings":[]}`。
+
+| 入口 | CLI 配置要点 |
+| --- | --- |
+| Claude Code | `command: "claude"`，`args_template: ["-p","--output-format","text"]`，通过 stdin 投递。[非交互调用](https://code.claude.com/docs/en/headless) |
+| Gemini CLI | `command: "gemini"`，`args_template: ["-p","审查标准输入中的补丁","--output-format","text"]`，完整材料走 stdin。[Headless 模式](https://geminicli.com/docs/cli/headless/) |
+| OpenCode | 对原生可执行文件用 `command: "opencode"`、`args_template: ["run","--","{prompt}"]`、`prompt_delivery: "arg_inline"`。绑定模型时设 `model_args: ["--model","{model}"]`。[CLI 入口](https://opencode.ai/docs/cli) |
+| 自定义包装脚本 | 例如 `command: "node"`，`args_template` 第一项写脚本绝对路径。脚本从 stdin 读完整提示，按下游协议取出最终答复写到 stdout，失败时返回非零退出码。 |
+
+### MCP 适配器
+
+设置 `adapter: "mcp"`、`server_name`、`tool_name`。runner 返回 `adapter_handled_by_coordinator: true`、快照 ID 和提示。主控只读调用该工具，将答复交给 `record-review` 对账指纹。工具故障也要登记 `INCONCLUSIVE`。未接线的 CLI 或 MCP 可先保存为 `enabled: false`。
+
+### 可选内置适配器
+
+使用 DSH 的配置、模型同步和诊断见 [DSH Headless 独立审查](./adapters/dsh.md)。
 
 ## 导出快照与独立评分
 
@@ -113,11 +122,11 @@ PASS 须无阻断，CHANGES_REQUESTED 须有阻断。证据不足说明缺口。
 ```
 
 1. 主控独立复核每个 [BLOCKING] 的源码、调用路径与复现。成立就修复并跑验收，再 snapshot。代码有变，原 PASS 即失效。对不成立的结论，保留原回执，在 `-Appeal` 中逐项列出引用、反证及复验方法，连同当前快照请独审者重新裁定。复审明确说明前一轮每项阻断如何解决或撤回。纯建议不拦截。
-2. 每单独审最多两轮，申诉、超时和格式错误均占一轮。子进程超时杀整棵树，非零退出、NDJSON 会话不一致、结尾未完成或回执矛盾均记 inconclusive。工作区指纹覆盖 HEAD、status、已暂存及未暂存补丁、未跟踪内容。发生篡改标 workspace_tampered，保留日志和现场，停下让用户决定如何处理变更。
+2. 每单独审最多两轮，申诉、超时和格式错误均占一轮。子进程超时杀整棵树，非零退出、适配器报告输出无效或回执矛盾均记 inconclusive。工作区指纹覆盖 HEAD、status、已暂存及未暂存补丁、未跟踪内容。发生篡改标 workspace_tampered，保留日志和现场，停下让用户决定如何处理变更。
 3. 外部回执用 `gate-codex-loop.ps1 -Action record-review -RunDir $run -SnapshotId $id -ReviewJson $text`，禁止把旧回执贴到新快照。MCP 指纹取自本轮送审。第三方回执和日志分别存入 third-party-review-N.json / .log，整单状态在 gate-state.json。账本保存评分阈值和审查者标识，凭据留在配置端。
 4. 交付前执行 `gate-codex-loop.ps1 -Action finalize -RunDir $run -WorkDir $work`。已有独立实测 ID 时也可传 `-SnapshotId`。只接受 skipped_unconfigured、最新 skipped_low、最新无未决阻断的 passed，或用户明确 closed_by_user。ok 为 false 时不能宣告交付。用户明确豁免后执行 `-Action close-by-user -RunDir $run -Reason "用户决定及依据"`，保留原独审发现。若工作区又有变化，同传 `-WorkDir $work` 将豁免绑定到当前版本，随后 finalize。脚本记录阻断或无定论的回执后返回非零退出码。
 
-每次送审将已校验的 `final-diff.patch` 原样保存为 `third-party-review-N.patch`。DSH 每轮新开会话，提示始终附上完整当前净 diff、工作区路径和改动概览。上轮为 `inconclusive` 且没有发现时，下一轮按完整独立审查重试。上轮已有结论或发现时，复审按 blocking、advisory 分组列出发现。同快照申诉优先核对主控反证。快照变化且有上轮补丁时，逐文件列出新增、移出、内容变化及补丁完全一致的路径。
+每次送审将已校验的 `final-diff.patch` 原样保存为 `third-party-review-N.patch`。每轮提示均附上完整当前净 diff、工作区路径和改动概览。上轮为 `inconclusive` 且没有发现时，下一轮按完整独立审查重试。上轮已有结论或发现时，复审按 blocking、advisory 分组列出发现。同快照申诉优先核对主控反证。快照变化且有上轮补丁时，逐文件列出新增、移出、内容变化及补丁完全一致的路径。
 
 回执与账本的 `timings_ms` 使用单调时钟，单位为整数毫秒。日志首部的 `timings_ms=<JSON>` 可直接对照同轮 stdout。
 
@@ -125,11 +134,11 @@ PASS 须无阻断，CHANGES_REQUESTED 须有阻断。证据不足说明缺口。
 | --- | --- |
 | `snapshot_verify_ms` | 读取净补丁、核对 SHA-256 并重算工作区快照 |
 | `pre_fingerprint_ms` / `post_fingerprint_ms` | 启动前采集工作区指纹 / 退出后复查指纹 |
-| `dsh_startup_ms` / `review_run_ms` | spawn 至 stdout 首条 session 事件 / 该事件至进程关闭 |
+| `startup_ms` / `review_run_ms` | spawn 至适配器从 stdout 识别首个就绪或会话事件 / 该事件至进程关闭 |
 | `process_ms` | spawn 至进程关闭 |
 | `total_ms` | 进入 runner 至清理临时文件、准备写回执；MCP 计至交接，返回回执时另测退出后指纹 |
 
-未执行的阶段记为 `null`。非 DSH 或缺少 session 事件时，两项 session 分段均为 `null`。直接用 `record-review` 登记的外部回执没有 runner 计时。DSH 输出中有可计数事件时，`metrics.steps` 和 `metrics.tool_calls` 分别记录 `status/step_end` 和 `tool_call` 的次数。
+未执行的阶段记为 `null`。适配器未上报就绪事件时，`startup_ms` 和 `review_run_ms` 均为 `null`。直接用 `record-review` 登记的外部回执没有 runner 计时。回执按适配器实际提供的数据记录 `reviewer_session_id`、`usage` 及事件计数 `metrics.steps`、`metrics.tool_calls`。
 
 **用户裁决卡**
 

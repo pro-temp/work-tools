@@ -171,7 +171,7 @@ test('list and detail refresh for ledger and standalone review files; summaries 
   const review = { round: 1, reviewer: 'audit', display_name: 'DSH 审查', model: 'workbuddy/deepseek-v4.1-flash', effort: 'max',
     snapshot_id: 'abc', verdict: 'changes_requested', summary: 'revise', raw_output: 'VERDICT: CHANGES_REQUESTED\n- [BLOCKING] defect',
     thinking: 'checked caller', usage: { input_tokens: 100, output_tokens: 40 },
-    timings_ms: { snapshot_verify_ms: 12, pre_fingerprint_ms: 8, dsh_startup_ms: 40, review_run_ms: 110,
+    timings_ms: { snapshot_verify_ms: 12, pre_fingerprint_ms: 8, startup_ms: 40, review_run_ms: 110,
       process_ms: 150, post_fingerprint_ms: 9, total_ms: 185 }, metrics: { steps: 3, tool_calls: 5 },
     findings: [{ severity: 'blocking', issue: 'defect', evidence: 'f:2', suggestion: 'fix', internal: 'hidden-value' }] };
   const state = { schema_version: 1, snapshot_id: 'abc',
@@ -268,4 +268,17 @@ test('timed-out DSH NDJSON raw_output is decoded into readable thinking/usage wi
   assert.equal(r.thinking, 'Line 1\n\nLine 2');
   assert.equal(r.usage.input_tokens, 50);
   assert.equal(r.usage.output_tokens, 20);
+});
+
+test('typed CLI output stays literal with a round adapter, gate adapter or unknown adapter', async (t) => {
+  const f = fixture(t);
+  const raw_output = '{"type":"review","verdict":"PASS"}';
+  const review = { reviewer: 'audit', snapshot_id: 'abc', verdict: 'pass', findings: [], raw_output };
+  const typedText = '{"type":"text","text":"literal JSON"}';
+  f.write('gate-state.json', { schema_version: 1, config_snapshot: { reviewer: { id: 'audit', adapter: 'cli' } },
+    third_party_reviews: [{ ...review, round: 1 }, { ...review, round: 2, raw_output: typedText },
+      { ...review, round: 3, reviewer: 'other' }, { ...review, round: 4, adapter: 'dsh-headless', raw_output: typedText }] });
+  const detail = await readRunDetail(f.discover());
+  assert.deepEqual(detail.run.gate.third_party_reviews.map(r => r.raw_output),
+    [raw_output, typedText, raw_output, 'literal JSON']);
 });

@@ -120,7 +120,7 @@ pwsh -NoProfile -File "<skill-dir>\scripts\run-codex.ps1" `
 - **按风险独审**。双方通过后先查本地配置。配置启用审查者时按规模、范围、风险计 10 分，默认总分 ≥6 或实际路径风险 ≥3 触发。门禁锁到最终快照，代码变化须重审。Viewer 分别展示本轮回执、整单门禁与逐轮发现。
 
 - **私有 `app-server` 引擎与实时纠偏打断**：默认每单启动独立 `codex app-server --listen stdio://` 子进程并开放本地认证 Named Pipe 控制通道（保留 `-Engine exec` 兼容回退），支持运行中通过 [scripts/steer-codex.ps1](./scripts/steer-codex.ps1) 立即发 `turn/steer` 原地纠偏转向（带 `clientUserMessageId` 幂等对账）或 `turn/interrupt` 优雅中止/换轮，无需干等结束后 `resume`。
-- **硬并发上限 2 与自动 `git worktree` 双写隔离**：通过 Windows Named Pipe 跨进程排他锁与独立槽位表（[scripts/lib/slots.mjs](./scripts/lib/slots.mjs)）硬限最多 2 个在跑派单（满额返回 `slots_full`），配合 Windows Job Object（`KILL_ON_JOB_CLOSE`）防止崩溃孤儿占槽；同仓并发写任务可通过 [scripts/worktree-codex.ps1](./scripts/worktree-codex.ps1) 自动执行 `prepare` / `inspect` / `integrate -DryRun` / `integrate` / `cleanup` 隔离集成闭环（`-LinkDirs` 为共享可写目录联接，仅适用于不会写入依赖目录的子单）。
+- **可配置并发上限与自动 `git worktree` 隔离**：通过 Windows Named Pipe 跨进程排他锁与独立槽位表（[scripts/lib/slots.mjs](./scripts/lib/slots.mjs)）强制执行本地 `max_concurrency` 上限（默认 `4`，可用 `config-codex-loop.ps1 -Action set-concurrency` 修改，满额返回 `slots_full`），配合 Windows Job Object（`KILL_ON_JOB_CLOSE`）防止崩溃孤儿占槽；同仓并发写任务可通过 [scripts/worktree-codex.ps1](./scripts/worktree-codex.ps1) 自动执行 `prepare` / `inspect` / `integrate -DryRun` / `integrate` / `cleanup` 隔离集成闭环（`-LinkDirs` 为共享可写目录联接，仅适用于不会写入依赖目录的子单）。
 - **强结构化回执与主控核验**。Schema 与语义校验覆盖 12 个必填字段、三态载荷、只读边界及逐条 `review_responses`，主控再对照真实 diff 和调用契约复核。
 - **权限硬锁与续跑防提权**：`-TaskKind plan|review` 启动前拒绝任何写权限参数；跨 `$RunDir` 续跑若无法从本地状态或 `rollout` 还原原权限，直接报 `unknown_resume_mode` 退出，绝不静默落回 `--yolo`。
 - **脏工作区首轮基线保护**：`-CaptureBaseline` 在首次运行时记录 `HEAD`、`status`、`diff` 与 `diff --cached`，复用 `$RunDir` 开新会话（如遇 `active_writer`）时自动保留首轮基线不覆盖。
@@ -133,27 +133,28 @@ pwsh -NoProfile -File "<skill-dir>\scripts\run-codex.ps1" `
 
 ```text
 codex-loop/
-├── SKILL.md                             # 主控与执行端协作流程、实时纠偏与并发 2/worktree 协议
+├── SKILL.md                             # 主控与执行端协作流程、实时纠偏与并发/worktree 协议
 ├── README.md                            # 开源安装、同步与使用指南
 ├── agents/
 │   └── openai.yaml                      # Codex 侧技能元信息（关闭隐式自动触发）
 ├── references/
 │   ├── codex-handoff.schema.json        # Codex 结构化回执 JSON Schema
+│   ├── adapters/dsh.md                  # 可选内置适配器说明
 │   ├── review-rubric.md                 # 严审、打回质证与终局裁定
 │   └── third-party-gate.md              # 评分、独审配置、送审和人工裁决模板
 ├── tests/                               # 零依赖 node:test
 └── scripts/
-    ├── run-codex.ps1                    # 核心封装脚本（默认 app-server 引擎、exec 回退、双槽限流、Job Object）
+    ├── run-codex.ps1                    # 核心封装脚本（默认 app-server 引擎、exec 回退、跨进程并发限流、Job Object）
     ├── steer-codex.ps1                  # 运行中实时纠偏（turn/steer）与打断（turn/interrupt）入口
-    ├── worktree-codex.ps1               # 同仓双写自动 git worktree 准备、巡检、安全集成与清理
+    ├── worktree-codex.ps1               # 同仓并发写自动 git worktree 准备、巡检、安全集成与清理
     ├── config-codex-loop.ps1            # 本地配置管理与 doctor
     ├── gate-codex-loop.ps1              # 快照、评分、记账与交付硬检查
-    ├── run-third-party-review.ps1       # DSH、CLI 审查与 MCP 移交
+    ├── run-third-party-review.ps1       # 进程送审与主控交接
     ├── wait-desktop-link.ps1            # 后台派单时短等桌面直达链接
     ├── add-sidebar-thread.ps1           # exec 回退引擎使用的桌面侧栏分区登记助手
     └── lib/
         ├── config.mjs / gate.mjs        # 配置契约、快照绑定和账本状态转换
-        ├── dsh-patch.mjs                # DSH 模型配置块与展示元数据解析
+        ├── adapters/                    # index 注册 cli、mcp 和 dsh-headless，隔离启动与回执协议
         ├── review-snapshot.mjs          # 私有 Git 索引、净 diff、只读指纹
         ├── third-party-runner.mjs       # 审查器调用与进程树超时回收
         ├── review-receipt.mjs           # JSON 与 Markdown 独审回执归一化
@@ -171,10 +172,12 @@ codex-loop/
 
 ### 配置和使用独审
 
-在 `scripts/` 下执行。默认配置位于 `~/.config/codex-loop/config.json`，用 `CODEX_LOOP_CONFIG` 可切换配置文件。
+在 `scripts/` 下执行。默认配置位于 `~/.config/codex-loop/config.json`，用 `CODEX_LOOP_CONFIG` 可切换配置文件。下例的 `review-agent review` 代表你已安装、可从 stdin 读取提示的只读命令，请按本机入口替换。
 
 ```powershell
-./config-codex-loop.ps1 -Action set-reviewer -Reviewer audit -ReviewerJson '{"enabled":true,"display_name":"DSH 独审","adapter":"dsh-headless","sync_profile":"desktop","patch_file":"dsh-review.patch.yml"}'
+# 可选：调整跨进程派单并发上限（默认 4）
+./config-codex-loop.ps1 -Action set-concurrency -MaxConcurrency 4
+./config-codex-loop.ps1 -Action set-reviewer -Reviewer audit -ReviewerJson '{"enabled":true,"display_name":"独立审查","adapter":"cli","command":"review-agent","args_template":["review"],"model_args":["--model","{model}"],"prompt_delivery":"stdin"}'
 ./config-codex-loop.ps1 -Action set-default -Reviewer audit
 ./config-codex-loop.ps1 -Action doctor
 $config = ./gate-codex-loop.ps1 -Action check-config -RunDir $run | ConvertFrom-Json
@@ -190,9 +193,9 @@ if (!$config.should_skip) {
 ./gate-codex-loop.ps1 -Action finalize -RunDir $run -WorkDir $work
 ```
 
-`sync_profile: "desktop"` 让 DSH 独审按指定 Profile、DSH home、只读审查补丁 `dsh-review.patch.yml` 的顺序读取模型配置。可用 `reviewer.model` / `reviewer.effort` 设置常用值，或用 `-Model` / `-Effort` 优先覆写本轮。显式覆写要求 provider 和 model 齐全，缺任一项都会在启动前记录 `review_error`。provider 由同步配置或审查补丁中的有效模型块提供，model 也可由 `-Model` 或 `reviewer.model` 指定。只传 `-Effort low` 时保留当前模型块的 provider 与 model。省略 `sync_profile` 或设为 `null` 可关闭同步。
+审查者可以返回单行 `VERDICT: PASS`，或 JSON `{"verdict":"PASS","findings":[]}`。使用 MCP 工具时，将 `adapter` 设为 `mcp`，填写 `server_name` 和 `tool_name`，由主控调用并登记回执。
 
-只读查询用 `gate-codex-loop.ps1 -Action check-config`，省略 `-RunDir`。多 worktree 派单时，每个子单使用独立 RunDir 和同一批次 ID；只在共享门禁目录初始化 `check-config -RunDir $batchRunDir -BatchId $batchId`（对子单使用带目录的预查会留下占位账本），集成后的主仓快照加 `-MultiWorktree`，评分、审查与 finalize 沿用共享目录。参数优先级、复审补丁与分段耗时见 [第三方独立审查门禁](./references/third-party-gate.md)。
+只读查询用 `gate-codex-loop.ps1 -Action check-config`，省略 `-RunDir`。多 worktree 派单时，每个子单使用独立 RunDir 和同一批次 ID；只在共享门禁目录初始化 `check-config -RunDir $batchRunDir -BatchId $batchId`（对子单使用带目录的预查会留下占位账本），集成后的主仓快照加 `-MultiWorktree`，评分、审查与 finalize 沿用共享目录。参数绑定、复审与计时见[第三方独立审查门禁](./references/third-party-gate.md)，内置 DSH 配置见[适配器专页](./references/adapters/dsh.md)。
 
 - **为什么实现模式默认 `-Mode yolo`**：Windows 下 Codex 的 `unelevated` 沙箱经常拦截项目内正常写/删文件，因此纯项目内作业默认使用 `yolo`，改由任务书边界 + 事后真实 `git diff` 严审兜底；涉及系统环境、全局安装或安全设置时请显式传 `-Mode auto` 或由主控报批代执行。
 - **只读模式的落盘边界**：`-TaskKind plan|review` 保证不对目标工作区写文件，但脚本仍会在 `$RunDir` 写入状态/事件日志并登记桌面侧栏。若场景严格要求本机零写入，直接在已打开的独立会话中输出文本即可。

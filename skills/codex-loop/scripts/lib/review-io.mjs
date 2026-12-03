@@ -2,6 +2,8 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { normRealFsPath, withNamedPipeLock, writeFileAtomic } from './slots.mjs';
 
+export const nonblank = (value) => typeof value === 'string' && Boolean(value.trim());
+
 export function readOptional(path) {
   try {
     return readFileSync(path);

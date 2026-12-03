@@ -2,8 +2,9 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
-import { configAction, configPath, defaultGate, readConfig, selectedReviewer } from '../scripts/lib/config.mjs';
-import { readDshPatches } from '../scripts/lib/dsh-patch.mjs';
+import { configAction, configPath, DEFAULT_MAX_CONCURRENCY, defaultGate, readConfig, selectedReviewer } from '../scripts/lib/config.mjs';
+import { gateAction } from '../scripts/lib/gate.mjs';
+import { readDshPatches } from '../scripts/lib/adapters/dsh-headless.mjs';
 import { cli, profilePatch, temporary } from './fixture.mjs';
 
 test('absent config, atomic edits, default selection, enable/disable, remove and clear', async (t) => {
@@ -155,4 +156,65 @@ test('disabled adapter slots can be saved before wiring the executable or MCP to
   const result = await configAction('doctor', {});
   assert.equal(result.ok, true);
   assert.ok(result.reviewers.every((r) => !r.available));
+});
+
+test('v1 cross-adapter fields retain validation and doctor checks', async (t) => {
+  temporary(t);
+  const settings = { ...cli, patch_file: 'audit.yml', sync_profile: 'desktop', server_name: 'unused' };
+  const set = (r) => configAction('set-reviewer', { reviewer: 'audit', settings: r });
+  await set(settings);
+  assert.equal((await configAction('doctor', {})).ok, false);
+  writeFileSync(join(dirname(configPath()), 'audit.yml'), '');
+  assert.equal((await configAction('doctor', {})).ok, true);
+  await assert.rejects(set({ ...settings, sync_profile: '../desktop' }), /invalid sync_profile/);
+  await assert.rejects(set({ ...settings, server_name: null }), /invalid server_name/);
+});
+
+test('CLI bindings require a nonempty argument group with the matching placeholder', async (t) => {
+  temporary(t);
+  const set = settings => configAction('set-reviewer', { reviewer: 'audit', settings });
+  for (const key of ['model', 'effort']) {
+    const field = key + '_args';
+    for (const value of [null, 'flag', [], [''], ['flag'], [42, `{${key}}`], [`{${key}}`, ' ']]) {
+      await assert.rejects(set({ ...cli, [field]: value }), new RegExp(field));
+    }
+    const binding = { [field]: [`--${key}={${key}}`] };
+    await set({ ...cli, ...binding });
+    for (const adapter of ['dsh-headless', 'mcp']) {
+      await assert.rejects(set({ ...cli, enabled: false, adapter, ...binding }), new RegExp('Unknown .*' + field));
+    }
+  }
+});
+
+test('max_concurrency defaults to 4, preserves omitted v1 configs, and validates set-concurrency', async (t) => {
+  temporary(t);
+  assert.equal(DEFAULT_MAX_CONCURRENCY, 4);
+  assert.equal(readConfig().max_concurrency, 4);
+  mkdirSync(dirname(configPath()), { recursive: true });
+  writeFileSync(configPath(), JSON.stringify({
+    version: 1,
+    risk_gate: defaultGate,
+    third_party_reviewers: { default: null, reviewers: {} },
+  }));
+  assert.equal(readConfig().max_concurrency, 4);
+  assert.equal((await configAction('doctor', {})).max_concurrency, 4);
+
+  await configAction('set-concurrency', { max_concurrency: 6 });
+  assert.equal(readConfig().max_concurrency, 6);
+  assert.equal((await configAction('doctor', {})).max_concurrency, 6);
+  assert.equal((await gateAction('check-config', {})).should_skip, true);
+
+  const good = readFileSync(configPath(), 'utf8');
+  for (const bad of [undefined, null, 0, -1, 1.5, '6', true]) {
+    await assert.rejects(configAction('set-concurrency', { max_concurrency: bad }), /Invalid max_concurrency/);
+  }
+  assert.equal(readFileSync(configPath(), 'utf8'), good);
+
+  writeFileSync(configPath(), JSON.stringify({
+    version: 1,
+    max_concurrency: 0,
+    risk_gate: defaultGate,
+    third_party_reviewers: { default: null, reviewers: {} },
+  }));
+  assert.throws(readConfig, /Invalid max_concurrency/);
 });

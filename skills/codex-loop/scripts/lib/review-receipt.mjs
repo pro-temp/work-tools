@@ -1,4 +1,4 @@
-import { nonblank } from './config.mjs';
+import { nonblank } from './review-io.mjs';
 
 export function inconclusive(error_kind, summary, findings = []) {
   return { verdict: 'inconclusive', summary, findings, error_kind };

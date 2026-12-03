@@ -541,39 +541,35 @@ function clipInlineText(text) {
   return text.length > MAX_INLINE_OUTPUT_CHARS ? `${text.slice(0, MAX_INLINE_OUTPUT_CHARS)}\n…(已截断，完整内容请看日志)` : text;
 }
 
-function decodeReviewDisplay(r) {
-  let rawOutput = typeof r.raw_output === 'string' ? r.raw_output.trim() : '';
+function decodeReviewDisplay(r, adapter) {
+  let rawOutput = typeof r.raw_output === 'string' ? r.raw_output : '';
   let thinking = typeof r.thinking === 'string' ? r.thinking.trim() : '';
   let usage = sanitizeUsage(r.usage);
-  // Legacy / timed-out DSH raw_output may contain raw NDJSON lines; decode them into readable text/thinking.
-  if (rawOutput.startsWith('{"type":')) {
-    const lines = rawOutput.split(/\r?\n/).filter((l) => l.trim());
+  // Older timeout receipts can contain an unfinished event stream instead of a parsed reply.
+  if ((!adapter || adapter === 'dsh-headless') && rawOutput.trimStart().startsWith('{"type":')) {
     const events = [];
-    for (const line of lines) {
-      try { events.push(JSON.parse(line)); } catch {}
+    for (const line of rawOutput.trim().split(/\r?\n/)) {
+      try { events.push(JSON.parse(line)); } catch {} // Retain complete events from a truncated stream.
     }
-    if (events.length && events.some((e) => e && typeof e.type === 'string')) {
-      if (!thinking) {
-        thinking = events.filter((e) => e?.type === 'thinking' && typeof e.text === 'string' && e.text.trim())
-          .map((e) => e.text.trim()).join('\n\n');
-      }
-      const finalEv = events.at(-1)?.type === 'final' ? events.at(-1) : null;
-      rawOutput = typeof finalEv?.text === 'string' && finalEv.text.trim()
-        ? finalEv.text.trim()
-        : events.filter((e) => e?.type === 'text' && typeof e.text === 'string' && e.text.trim())
-          .map((e) => e.text.trim()).join('\n\n');
-      if (!usage) {
-        let total = null;
-        for (const ev of events) {
-          if (ev?.type !== 'status' || ev.phase !== 'step_end' || !ev.usage || typeof ev.usage !== 'object') continue;
-          if (!total) total = { input_tokens: 0, output_tokens: 0, cached_input_tokens: 0, reasoning_output_tokens: 0 };
-          if (Number.isFinite(ev.usage.inputTokens)) total.input_tokens += ev.usage.inputTokens;
-          if (Number.isFinite(ev.usage.outputTokens)) total.output_tokens += ev.usage.outputTokens;
-          if (Number.isFinite(ev.usage.cacheReadTokens)) total.cached_input_tokens += ev.usage.cacheReadTokens;
-          if (Number.isFinite(ev.usage.reasoningTokens)) total.reasoning_output_tokens += ev.usage.reasoningTokens;
-        }
-        usage = sanitizeUsage(total);
-      }
+    const textFor = type => events.filter(e => e?.type === type && typeof e.text === 'string' && e.text.trim())
+      .map(e => e.text.trim()).join('\n\n');
+    const final = events.at(-1);
+    const finalText = final?.type === 'final' && typeof final.text === 'string' ? final.text.trim() : '';
+    const body = finalText || textFor('text');
+    const thoughts = textFor('thinking');
+    let total = null;
+    for (const ev of events) {
+      if (ev?.type !== 'status' || ev.phase !== 'step_end' || !ev.usage) continue;
+      const counts = sanitizeUsage({ input_tokens: ev.usage.inputTokens, output_tokens: ev.usage.outputTokens,
+        cached_input_tokens: ev.usage.cacheReadTokens, reasoning_output_tokens: ev.usage.reasoningTokens });
+      if (!counts) continue;
+      total ??= { input_tokens: 0, output_tokens: 0, cached_input_tokens: 0, reasoning_output_tokens: 0 };
+      for (const [key, count] of Object.entries(counts)) total[key] += count;
+    }
+    if (body || thoughts || total) {
+      rawOutput = body;
+      thinking ||= thoughts;
+      usage ??= total;
     }
   }
   return { raw_output: clipInlineText(rawOutput), thinking: clipInlineText(thinking), usage };
@@ -619,7 +615,7 @@ function gateSummary(manifest, detailed = false) {
     ...summary,
     final_reason: state.final_reason,
     third_party_reviews: state.third_party_reviews.map((r) => {
-      const display = decodeReviewDisplay(r);
+      const display = decodeReviewDisplay(r, r.adapter ?? (reviewer && reviewer.id === r.reviewer ? reviewer.adapter : undefined));
       return {
         round: r.round,
         reviewer: r.reviewer,

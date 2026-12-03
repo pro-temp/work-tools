@@ -1,7 +1,8 @@
-import { join } from 'node:path';
-import { inRange, nonblank, readConfig, reviewerSettings, selectedReviewer } from './config.mjs';
+import { dirname, join } from 'node:path';
+import { getAdapter } from './adapters/index.mjs';
+import { configPath, inRange, readConfig, selectedReviewer } from './config.mjs';
 import { isMainModule, writeFileAtomic } from './slots.mjs';
-import { jsonCli, readOptional, withFileLock, writeJson } from './review-io.mjs';
+import { jsonCli, nonblank, readOptional, withFileLock, writeJson } from './review-io.mjs';
 import { captureBaseline, computeSnapshot, workspaceChange } from './review-snapshot.mjs';
 import { inconclusive, normalizeReceipt } from './review-receipt.mjs';
 
@@ -25,13 +26,14 @@ export function saveGate(runDir, state) {
 
 function checkConfig(runDir, state, batchId = null) {
   const config = readConfig();
+  const ctx = { configDir: dirname(configPath()) };
   if (state?.gate_locked) {
     const pinned = state.config_snapshot.reviewer;
     const current = config.third_party_reviewers.reviewers[pinned.id];
-    if (pinned.adapter === 'dsh-headless' && current?.adapter === 'dsh-headless' && current.sync_profile) {
-      const { metadata } = reviewerSettings(current);
-      if (pinned.model !== metadata.model || pinned.effort !== metadata.effort) {
-        Object.assign(pinned, metadata);
+    if (current?.adapter === pinned.adapter) {
+      const { model, effort, refreshWhenLocked } = getAdapter(current.adapter).resolveMetadata(current, ctx);
+      if (refreshWhenLocked && (pinned.model !== model || pinned.effort !== effort)) {
+        Object.assign(pinned, { model, effort });
         saveGate(runDir, state);
       }
     }
@@ -40,13 +42,15 @@ function checkConfig(runDir, state, batchId = null) {
   const id = selectedReviewer(config);
   const skip = !config.risk_gate.enabled || id === null;
   const reviewer = config.third_party_reviewers.reviewers[id];
+  const metadata = id === null ? null : getAdapter(reviewer.adapter).resolveMetadata(reviewer, ctx);
   const config_snapshot = {
     risk_gate: config.risk_gate,
     reviewer: id === null ? null : {
       id,
       display_name: reviewer.display_name,
       adapter: reviewer.adapter,
-      ...reviewerSettings(reviewer).metadata,
+      model: metadata.model,
+      effort: metadata.effort,
     },
   };
   if (runDir) {
@@ -126,6 +130,7 @@ export function storeReview(runDir, state, reviewer, receipt, log, round, meta =
   const review = {
     round,
     reviewer,
+    adapter: meta.adapter,
     display_name: meta.display_name ?? state.config_snapshot?.reviewer?.display_name ?? null,
     model: meta.model ?? null,
     effort: meta.effort ?? null,
@@ -136,7 +141,7 @@ export function storeReview(runDir, state, reviewer, receipt, log, round, meta =
     ...(meta.usage ? { usage: meta.usage } : {}),
     ...(meta.timings_ms ? { timings_ms: meta.timings_ms } : {}),
     ...(meta.metrics ? { metrics: meta.metrics } : {}),
-    ...(meta.dsh_session_id ? { dsh_session_id: meta.dsh_session_id } : {}),
+    ...(meta.reviewer_session_id ? { reviewer_session_id: meta.reviewer_session_id } : {}),
   };
   const header = meta.timings_ms ? 'timings_ms=' + JSON.stringify(meta.timings_ms) + '\n' : '';
   writeFileAtomic(join(runDir, `third-party-review-${round}.log`), header + log);
@@ -162,7 +167,9 @@ function recordExternal(state, input) {
   }
   const rawText = typeof input.review === 'string' ? input.review : JSON.stringify(input.review, null, 2);
   const cfgRev = state.config_snapshot?.reviewer;
-  return storeReview(input.runDir, state, pending?.reviewer ?? input.reviewer ?? cfgRev.id, receipt, rawText, round, {
+  const reviewerId = pending?.reviewer ?? input.reviewer ?? cfgRev.id;
+  return storeReview(input.runDir, state, reviewerId, receipt, rawText, round, {
+    adapter: pending?.adapter ?? (reviewerId === cfgRev?.id ? cfgRev.adapter : undefined),
     display_name: pending?.display_name ?? cfgRev?.display_name ?? null,
     model: nonblank(input.model) ? input.model.trim() : (pending?.model ?? cfgRev?.model ?? null),
     effort: nonblank(input.effort) ? input.effort.trim() : (pending?.effort ?? cfgRev?.effort ?? null),

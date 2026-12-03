@@ -30,8 +30,7 @@ param(
     [ValidateSet('app-server', 'exec')]
     [string]$Engine = 'app-server',
 
-    [ValidateRange(1, 2)]
-    [int]$MaxConcurrency = 2,
+    [Nullable[int]]$MaxConcurrency = $null,
 
     [string]$BatchId,
 
@@ -567,6 +566,7 @@ function Find-PreviousSessionStatus([string]$Dir, [string]$Id) {
     $preflightErrors = @(
         'invalid_session', 'missing_worktree', 'worktree_binding_mismatch',
         'invalid_arguments', 'unknown_resume_mode', 'slots_full',
+        'invalid_max_concurrency', 'invalid_config',
         'duplicate_run_dir', 'duplicate_attempt_id', 'active_writer',
         'worktree_in_use', 'worktree_busy', 'job_object_failed'
     )

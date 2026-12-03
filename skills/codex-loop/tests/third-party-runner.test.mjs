@@ -6,7 +6,8 @@ import test from 'node:test';
 import { configAction } from '../scripts/lib/config.mjs';
 import { readGate } from '../scripts/lib/gate.mjs';
 import { normalizeReceipt } from '../scripts/lib/review-receipt.mjs';
-import { parseDsh, runThirdParty } from '../scripts/lib/third-party-runner.mjs';
+import dsh from '../scripts/lib/adapters/dsh-headless.mjs';
+import { runThirdParty } from '../scripts/lib/third-party-runner.mjs';
 import { assessment, change, cli, pass, profilePatch, ready } from './fixture.mjs';
 
 function mockDsh(dir, source) {
@@ -60,9 +61,9 @@ test('DSH rejects incomplete, invalid or mixed-session output', () => {
   const final = { type: 'final', sessionId: 'abc', reason: { kind: 'completed' }, text: 'VERDICT: PASS' };
   for (const raw of [first, 'banner\n' + first, first + '\n' + JSON.stringify({ ...final, sessionId: 'def' }),
     first + '\n' + JSON.stringify({ ...final, reason: { kind: 'cancelled' } }), first + '\nnull']) {
-    assert.equal(parseDsh(raw).verdict, 'inconclusive');
+    assert.equal(dsh.parseOutput(raw, '').receipt.verdict, 'inconclusive');
   }
-  assert.equal(parseDsh(first + '\n' + JSON.stringify(final)).verdict, 'pass');
+  assert.equal(dsh.parseOutput(first + '\n' + JSON.stringify(final), '').receipt.verdict, 'pass');
 });
 
 test('partial DSH stdout retains valid counters and measures only an observed session', async (t) => {
@@ -78,14 +79,14 @@ test('partial DSH stdout retains valid counters and measures only an observed se
   const first = await runThirdParty(f);
   assert.equal(first.error_kind, 'invalid_ndjson');
   assert.deepEqual(first.metrics, { steps: 1, tool_calls: 1 });
-  assert.equal(first.timings_ms.dsh_startup_ms, null);
+  assert.equal(first.timings_ms.startup_ms, null);
   assert.equal(first.timings_ms.review_run_ms, null);
   assert.ok(Number.isInteger(first.timings_ms.process_ms));
   settings.extra_env.SESSION = 'yes';
   await configAction('set-reviewer', { reviewer: 'audit', settings });
   const second = await runThirdParty(f);
   assert.equal(second.error_kind, 'invalid_ndjson');
-  assert.ok(Number.isInteger(second.timings_ms.dsh_startup_ms));
+  assert.ok(Number.isInteger(second.timings_ms.startup_ms));
   assert.ok(Number.isInteger(second.timings_ms.review_run_ms));
 });
 
@@ -122,17 +123,18 @@ test('DSH executable with spaces receives flags and full stdin, records final ev
   assert.equal(first.model, 'workbuddy/deepseek-v4.1-flash');
   assert.equal(first.effort, 'max');
   assert.equal(first.raw_output, 'VERDICT: PASS\nClean diff.');
+  assert.equal(first.reviewer_session_id, 'stable');
   assert.equal(first.thinking, 'checking caller contracts');
   assert.deepEqual(first.usage, { input_tokens: 120, output_tokens: 45, cached_input_tokens: 30, reasoning_output_tokens: 0 });
   assert.deepEqual(first.metrics, { steps: 1, tool_calls: 2 });
   assert.deepEqual(JSON.parse(readFileSync(join(f.runDir, 'third-party-review-1.json'))), first);
   assert.deepEqual(readGate(f.runDir).third_party_reviews[0], first);
   const timing = first.timings_ms;
-  assert.deepEqual(Object.keys(timing).sort(), ['dsh_startup_ms', 'post_fingerprint_ms', 'pre_fingerprint_ms',
-    'process_ms', 'review_run_ms', 'snapshot_verify_ms', 'total_ms']);
+  assert.deepEqual(Object.keys(timing).sort(), ['post_fingerprint_ms', 'pre_fingerprint_ms',
+    'process_ms', 'review_run_ms', 'snapshot_verify_ms', 'startup_ms', 'total_ms']);
   assert.ok(Object.values(timing).every(ms => Number.isInteger(ms) && ms >= 0));
-  assert.ok(timing.dsh_startup_ms >= 30 && timing.review_run_ms >= 30);
-  assert.ok(Math.abs(timing.process_ms - timing.dsh_startup_ms - timing.review_run_ms) <= 1);
+  assert.ok(timing.startup_ms >= 30 && timing.review_run_ms >= 30);
+  assert.ok(Math.abs(timing.process_ms - timing.startup_ms - timing.review_run_ms) <= 1);
   assert.ok(timing.total_ms >= timing.process_ms);
   const log = readFileSync(join(f.runDir, 'third-party-review-1.log'), 'utf8');
   assert.deepEqual(JSON.parse(/^timings_ms=(.+)$/m.exec(log)[1]), timing);
@@ -167,6 +169,7 @@ test('sync_profile forwards only the raw LLM rows before the readonly patch and 
   assert.equal(first.verdict, 'pass', first.summary);
   assert.deepEqual([first.model, first.effort], ['workbuddy/deepseek-v4.1-flash', 'max']);
   const call = invocation();
+  assert.ok(call.prompt.includes(dsh.promptHint()));
   const overlay = call.args[3];
   assert.equal(call.home, home);
   assert.deepEqual(call.args, ['--profile', 'headless', '--patch', overlay, '--patch', policy, '--json',
@@ -354,6 +357,7 @@ for (const mode of ['stdin', 'arg_inline', 'arg_file']) {
       const [mode, work, diff, ...rest] = process.argv.slice(2);
       const text = mode === 'arg_inline' ? rest[0] : readFileSync(mode === 'stdin' ? 0 : rest[0], 'utf8');
       assert.equal(process.cwd(), work);
+      assert.doesNotMatch(text, /pwsh|Get-ChildItem|Select-String/);
       assert.ok(text.includes(readFileSync(diff, 'utf8')) && text.includes('literal {workdir} & "unicode 空格"'));
       assert.equal(rest.length, mode === 'stdin' ? 0 : 1);
       console.log('VERDICT: PASS\\n[ADVISORY] checked');
@@ -364,7 +368,7 @@ for (const mode of ['stdin', 'arg_inline', 'arg_file']) {
     const result = await runThirdParty({ ...f, task: 'literal {workdir} & "unicode 空格"' });
     assert.equal(result.verdict, 'pass', readFileSync(join(f.runDir, 'third-party-review-1.log'), 'utf8'));
     assert.equal(result.findings[0].severity, 'advisory');
-    assert.equal(result.timings_ms.dsh_startup_ms, null);
+    assert.equal(result.timings_ms.startup_ms, null);
     assert.equal(result.timings_ms.review_run_ms, null);
     assert.ok(Number.isInteger(result.timings_ms.process_ms));
     assert.ok(!('metrics' in result));
@@ -433,7 +437,8 @@ test('MCP handoff pins snapshot and fingerprint; no parallel handoff or stale re
   assert.match(handoff.prompt, /最终净 diff/);
   assert.ok(handoff.prompt.includes(f.workDir));
   assert.ok(handoff.prompt.includes(readFileSync(join(f.runDir, 'diff-stat.txt'), 'utf8').trimEnd()));
-  assert.match(handoff.prompt, /同一步并行批量调用 read \/ grep/);
+  assert.match(handoff.prompt, /同一步并行批量读取/);
+  assert.doesNotMatch(handoff.prompt, /pwsh|Get-ChildItem|Select-String/);
   assert.ok(!handoff.prompt.includes(assessment.rationale) && !handoff.prompt.includes(assessment.watch_points[0]));
   await assert.rejects(runThirdParty(f), /outstanding MCP/);
   await assert.rejects(f.action('record-review', { snapshotId: 'old', review: pass }), /snapshot/);
@@ -495,4 +500,59 @@ test('same-snapshot re-review without appeal omits the appeal-only guidance', as
   assert.ok(prompt.includes(change.findings[0].issue));
   assert.doesNotMatch(prompt, /属申诉复核/);
   assert.ok(prompt.endsWith('最终净 diff\n' + readFileSync(join(f.runDir, 'final-diff.patch'), 'utf8')));
+});
+
+test('CLI binds defaults and explicit overrides as literal argv on both sides of the template boundary', async (t) => {
+  const f = await ready(t);
+  const script = join(f.root, 'argv.mjs');
+  const trace = join(f.root, 'args.json');
+  writeFileSync(script, "import {writeFileSync} from 'node:fs';writeFileSync(process.env.TRACE, JSON.stringify(process.argv.slice(2)));console.log('VERDICT: PASS')");
+  const args_template = [script, '{model}', '{effort}'];
+  const settings = { ...cli, args_template, model: ' base model ', effort: ' low ', model_args: ['--model={model}/{model}'],
+    effort_args: ['--effort', '{effort}'], extra_env: { TRACE: trace } };
+  const set = () => configAction('set-reviewer', { reviewer: 'audit', settings });
+  await set();
+  const first = await runThirdParty({ ...f, model: '  ' });
+  assert.deepEqual([first.verdict, first.model, first.effort], ['pass', 'base model', 'low']);
+  assert.deepEqual(JSON.parse(readFileSync(trace)), ['{model}', '{effort}', '--model=base model/base model', '--effort', 'low']);
+  args_template.push('--', '{prompt}', '--');
+  settings.prompt_delivery = 'arg_inline';
+  await set();
+  const second = await runThirdParty({ ...f, model: ' $& v2 ', effort: ' high ' });
+  assert.deepEqual([second.verdict, second.model, second.effort], ['pass', '$& v2', 'high']);
+  const args = JSON.parse(readFileSync(trace));
+  assert.deepEqual(args.slice(0, 6), ['{model}', '{effort}', '--model=$& v2/$& v2', '--effort', 'high', '--']);
+  assert.match(args[6], /独立只读源码静态审查/);
+  assert.deepEqual(args.slice(7), ['--']);
+});
+
+test('explicit unbound CLI model and effort consume a review_error before launch', async (t) => {
+  const f = await ready(t);
+  const trace = join(f.root, 'launched');
+  await configAction('set-reviewer', { reviewer: 'audit', settings: { ...cli, args_template: ['-e',
+    "require('node:fs').writeFileSync(process.env.TRACE, '')"], extra_env: { TRACE: trace } } });
+  for (const key of ['model', 'effort']) {
+    const review = await runThirdParty({ ...f, [key]: 'override' });
+    assert.deepEqual([review.verdict, review.error_kind, review.timings_ms.process_ms], ['inconclusive', 'review_error', null]);
+    assert.match(review.summary, new RegExp(key + '_args'));
+    assert.equal(existsSync(trace), false);
+  }
+});
+
+test('CLI label-only defaults and empty optional bindings add no arguments', async (t) => {
+  const settings = { ...cli, model: 'label', effort_args: ['--effort', '{effort}'],
+    args_template: ['-e', "require('node:assert/strict').equal(process.argv.length,1);console.log('VERDICT: PASS')"] };
+  const f = await ready(t, settings);
+  const review = await runThirdParty({ ...f, model: ' ', effort: ' ' });
+  assert.deepEqual([review.verdict, review.model, review.effort], ['pass', 'label', null]);
+});
+
+test('Windows batch safety checks include CLI model arguments', { skip: process.platform !== 'win32' }, async (t) => {
+  const f = await ready(t);
+  const command = mockDsh(f.root, "console.log('VERDICT: PASS')");
+  await configAction('set-reviewer', { reviewer: 'audit', settings: { ...cli, command, model_args: ['--model', '{model}'] } });
+  const review = await runThirdParty({ ...f, model: '%PATH%' });
+  assert.equal(review.error_kind, 'review_error');
+  assert.match(review.summary, /Batch arguments/);
+  assert.equal(review.timings_ms.process_ms, null);
 });

@@ -10,15 +10,48 @@ import {
   writeFileSync,
 } from 'node:fs';
 import net from 'node:net';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-export const HARD_MAX_CONCURRENCY = 2;
-export const DEFAULT_MAX_CONCURRENCY = HARD_MAX_CONCURRENCY;
+export const DEFAULT_MAX_CONCURRENCY = 4;
 const LOCK_WAIT_MS = 15_000;
 const PID_START_DRIFT_MS = 15_000;
 const PID_REUSE_CHECK_AGE_MS = 60_000;
+
+export function configPath() {
+  return resolve(process.env.CODEX_LOOP_CONFIG || join(homedir(), '.config', 'codex-loop', 'config.json'));
+}
+
+export function configuredMaxConcurrency() {
+  const path = configPath();
+  let raw;
+  try {
+    raw = readFileSync(path, 'utf8');
+  } catch (err) {
+    if (err?.code === 'ENOENT') return DEFAULT_MAX_CONCURRENCY;
+    throw new Error(`Invalid config ${path}: ${err.message}`);
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(raw.replace(/^\uFEFF/, ''));
+  } catch (err) {
+    throw new Error(`Invalid config ${path}: ${err.message}`);
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(`Invalid config ${path}: config must be an object`);
+  }
+  if (parsed.version !== 1) {
+    throw new Error(`Invalid config ${path}: Expected config version 1`);
+  }
+  if (!Object.hasOwn(parsed, 'max_concurrency')) {
+    return DEFAULT_MAX_CONCURRENCY;
+  }
+  if (!Number.isInteger(parsed.max_concurrency) || parsed.max_concurrency < 1) {
+    throw new Error(`Invalid config ${path}: Invalid max_concurrency (integer >= 1)`);
+  }
+  return parsed.max_concurrency;
+}
 
 export function getSlotsFilePath() {
   if (process.env.CODEX_LOOP_SLOTS_FILE) {
@@ -340,15 +373,26 @@ export async function listSlots(slotsFile = getSlotsFilePath()) {
 }
 
 export async function acquireSlot(input, slotsFile = getSlotsFilePath()) {
-  let maxConcurrency = HARD_MAX_CONCURRENCY;
+  let configuredLimit;
+  try {
+    configuredLimit = configuredMaxConcurrency();
+  } catch (err) {
+    return {
+      ok: false,
+      error_kind: 'invalid_config',
+      message: err.message,
+    };
+  }
+
+  let maxConcurrency = configuredLimit;
   if (input.max_concurrency !== undefined && input.max_concurrency !== null) {
-    const parsed = Number(input.max_concurrency);
-    if (!Number.isInteger(parsed) || parsed < 1 || parsed > HARD_MAX_CONCURRENCY) {
+    const parsed = input.max_concurrency;
+    if (!Number.isInteger(parsed) || parsed < 1 || parsed > configuredLimit) {
       return {
         ok: false,
         error_kind: 'invalid_max_concurrency',
-        max_concurrency: HARD_MAX_CONCURRENCY,
-        message: `max_concurrency must be an integer between 1 and ${HARD_MAX_CONCURRENCY} (received ${JSON.stringify(input.max_concurrency)}).`,
+        max_concurrency: configuredLimit,
+        message: `max_concurrency must be an integer between 1 and ${configuredLimit} (received ${JSON.stringify(input.max_concurrency)}).`,
       };
     }
     maxConcurrency = parsed;
