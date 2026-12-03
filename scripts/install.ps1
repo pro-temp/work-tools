@@ -29,18 +29,10 @@ $agentsSkillsDir = Join-Path $agentsDir 'skills'
 $geminiConfigDir = Join-Path $homeDir '.gemini\config'
 $geminiSkillsDir = Join-Path $geminiConfigDir 'skills'
 $geminiPluginsDir = Join-Path $geminiConfigDir 'plugins'
-$sharedPluginDir = Join-Path $geminiPluginsDir 'shared-agent-skills'
-$sharedPluginSkillsDir = Join-Path $sharedPluginDir 'skills'
 
-# Skills in this repo that should also be bridged into AGY via shared-agent-skills
-$sharedBridgeSkills = @(
-  'bun-effect-drizzle-conventions',
-  'business-frontend-ai-navigation',
-  'confluence-flow',
-  'frontend-web-platform-guidance',
-  'instruction-audit',
-  'jira-flow',
-  'usage-query'
+# Deprecated AGY plugins kept in the repo for archive/reference only
+$deprecatedPlugins = @(
+  'shared-agent-skills'
 )
 
 $mappings = [System.Collections.Generic.List[hashtable]]::new()
@@ -70,17 +62,11 @@ Get-ChildItem (Join-Path $repoRoot 'skills') -Directory | Sort-Object Name | For
   }
 }
 
-# 2. AGY plugins
-Get-ChildItem (Join-Path $repoRoot 'agy-plugins') -Directory | Sort-Object Name | ForEach-Object {
-  if ($_.Name -eq 'shared-agent-skills') {
-    # Keep shared-agent-skills/ as a real directory so unmanaged local skill links stay intact
-    $mappings.Add(@{
-      Kind   = 'File'
-      Source = Join-Path $_.FullName 'plugin.json'
-      Link   = Join-Path $sharedPluginDir 'plugin.json'
-      Label  = 'agy-plugin:shared-agent-skills/plugin.json'
-    })
-  } else {
+# 2. AGY plugins (skip deprecated plugins)
+Get-ChildItem (Join-Path $repoRoot 'agy-plugins') -Directory |
+  Where-Object { $deprecatedPlugins -notcontains $_.Name } |
+  Sort-Object Name |
+  ForEach-Object {
     $mappings.Add(@{
       Kind   = 'Directory'
       Source = $_.FullName
@@ -88,22 +74,8 @@ Get-ChildItem (Join-Path $repoRoot 'agy-plugins') -Directory | Sort-Object Name 
       Label  = "agy-plugin:$($_.Name)"
     })
   }
-}
 
-# 3. Bridge selected skills into shared-agent-skills/skills/
-foreach ($name in $sharedBridgeSkills) {
-  $repoSkill = Join-Path $repoRoot "skills\$name"
-  if (Test-Path $repoSkill) {
-    $mappings.Add(@{
-      Kind   = 'Directory'
-      Source = Join-Path $agentsSkillsDir $name
-      Link   = Join-Path $sharedPluginSkillsDir $name
-      Label  = "shared-bridge:$name"
-    })
-  }
-}
-
-# 4. Global rules
+# 3. Global rules
 $mappings.Add(@{
   Kind   = 'File'
   Source = Join-Path $repoRoot 'rules\agents\AGENTS.md'

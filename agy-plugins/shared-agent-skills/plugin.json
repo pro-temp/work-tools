@@ -1,5 +1,6 @@
 {
   "name": "shared-agent-skills",
-  "displayName": "Shared Agent Skills",
-  "description": "Selected cross-agent skills linked from ~/.agents/skills."
+  "displayName": "Shared Agent Skills (Deprecated)",
+  "description": "[Deprecated] Legacy ~/.agents/skills bridge. Antigravity App v2.36.0+ and CLI v1.5.16+ natively discover ~/.agents/skills.",
+  "disabled": true
 }

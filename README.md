@@ -16,12 +16,12 @@ work-tools/
 │   ├── instruction-audit/              # AGENTS.md / CLAUDE.md / SKILL.md 指令审计与精简
 │   ├── jira-flow/                      # Jira 工单查询/创建/流转 CLI
 │   └── usage-query/                    # 自然语言查询本地 ccusage Token 用量
-├── agy-plugins/                        # 自建 Antigravity（AGY）插件（5 个）
+├── agy-plugins/                        # 自建 Antigravity（AGY）插件（4 个启用，1 个已废弃）
 │   ├── codex-loop-viewer/              # 右侧栏 Sidecar：实时原样查看 codex-loop 交互
 │   ├── context-lens/                   # 上下文占用环形图与本地 Markdown 会话交接
 │   ├── conversation-storage/           # 设备存储侧栏，查看占用并归档、恢复或删除会话
 │   ├── next-step-advisor/              # 回复末尾下一步建议 + /next 原生选项卡片
-│   └── shared-agent-skills/            # 将 ~/.agents/skills 中精选技能桥接到 AGY
+│   └── shared-agent-skills/            # [已废弃] 旧版 ~/.agents/skills 桥接插件（AGY 已原生支持）
 ├── rules/                              # 自建全局规则（2 份）
 │   ├── agents/                         # 跨 Agent 全局工程规则（AGENTS.md + ATTRIBUTION.md）
 │   └── antigravity/                    # Antigravity 工作进度汇报规则（AGENTS.md）
@@ -43,7 +43,7 @@ pwsh -File .\scripts\install.ps1 -Status
 ```
 
 - 仅管理本仓库包含的条目；本机已有的公司私有 Skill、官方市场插件与第三方插件不受影响。
-- `agy-plugins/shared-agent-skills` 在本机保留为普通目录，脚本仅软链其 `plugin.json` 并在 `skills/` 下补齐精选技能软链，详见 [shared-agent-skills/README.md](agy-plugins/shared-agent-skills/README.md)。
+- `agy-plugins/shared-agent-skills` 已废弃（Antigravity App v2.36.0+ / CLI v1.5.16+ 已原生发现 `~/.agents/skills/`），`scripts/install.ps1` 会跳过该目录不再挂载，详见 [shared-agent-skills/README.md](agy-plugins/shared-agent-skills/README.md)。
 
 ## 本地映射对照
 
@@ -51,7 +51,7 @@ pwsh -File .\scripts\install.ps1 -Status
 | --- | --- | --- |
 | 通用 Skills（8 个） | `skills/<name>` | `~/.agents/skills/<name>` |
 | `codex-loop` Skill | `skills/codex-loop` | `~/.gemini/config/skills/codex-loop`（`~/.agents/skills/codex-loop` 软链指向此处） |
-| AGY 插件 | `agy-plugins/<name>` | `~/.gemini/config/plugins/<name>`（`shared-agent-skills` 仅软链 `plugin.json`） |
+| AGY 插件（4 个启用） | `agy-plugins/<name>` | `~/.gemini/config/plugins/<name>`（跳过已废弃的 `shared-agent-skills`） |
 | 跨 Agent 全局规则 | `rules/agents/AGENTS.md`（及 `ATTRIBUTION.md`） | `~/.agents/AGENTS.md`（`GEMINI.md` / `.codex/AGENTS.md` 软链至此，Claude `CLAUDE.md` 引用至此） |
 | AGY 进度汇报规则 | `rules/antigravity/AGENTS.md` | `~/.gemini/config/AGENTS.md` |
 
