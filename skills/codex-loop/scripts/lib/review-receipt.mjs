@@ -4,14 +4,31 @@ export function inconclusive(error_kind, summary, findings = []) {
   return { verdict: 'inconclusive', summary, findings, error_kind };
 }
 
+function normalizeJsonReceipt(candidate, fenced) {
+  let value;
+  let trailingVerdict;
+  try {
+    value = JSON.parse(candidate);
+  } catch (error) {
+    trailingVerdict = !fenced && /[\r\n][ \t]*VERDICT:[ \t]*(PASS|CHANGES_REQUESTED|INCONCLUSIVE)$/i.exec(candidate);
+    if (!trailingVerdict) throw error;
+    value = JSON.parse(candidate.slice(0, trailingVerdict.index).trimEnd());
+  }
+  const receipt = normalizeReceipt(value);
+  if (trailingVerdict && !receipt.error_kind && receipt.verdict !== trailingVerdict[1].toLowerCase()) {
+    return inconclusive('inconsistent_verdict', 'Trailing VERDICT line conflicts with JSON verdict', receipt.findings);
+  }
+  return receipt;
+}
+
 export function normalizeReceipt(value) {
   if (typeof value === 'string') {
     const text = value.trim();
-    const fence = text.match(/```(?:json)?\s*\n([\s\S]*?)\n\s*```/i);
+    const fence = text.startsWith('{') ? null : text.match(/```(?:json)?\s*\n([\s\S]*?)\n\s*```/i);
     const candidate = (fence?.[1] ?? text).trim();
     if (candidate.startsWith('{') || fence?.[0].startsWith('```json')) {
       try {
-        return normalizeReceipt(JSON.parse(candidate));
+        return normalizeJsonReceipt(candidate, Boolean(fence));
       } catch (error) {
         return inconclusive('invalid_receipt', 'Invalid review JSON: ' + error.message);
       }

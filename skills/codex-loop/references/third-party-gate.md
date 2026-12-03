@@ -116,8 +116,8 @@ $a = '{"scope":2,"risk":3,"confidence":"high","inconclusive":false,"rationale":"
 ```text
 请独立只读静态审查快照 <snapshot_id>。目标 <目标及验收>。净 diff <内容>。仅对照现行源码、真实调用方与已有实测结论核验，不要运行测试脚本、构建或验证命令。
 每条发现给出位置、可达操作、错误后果、修法与验证。实证违反现行契约标 blocking，风格或扩边界建议标 advisory。
-输出 {"verdict":"PASS","summary":"结论","findings":[]} 或逐项 {severity,issue,evidence,suggestion}。
-也可输出 VERDICT: PASS | CHANGES_REQUESTED | INCONCLUSIVE（只选一项），逐行 [BLOCKING] / [ADVISORY]。
+输出格式二选一，不要混用。优先仅输出一个纯 JSON 对象 {"verdict":"PASS|CHANGES_REQUESTED|INCONCLUSIVE","summary":"结论","findings":[{"severity":"blocking|advisory","issue":"问题","evidence":"证据","suggestion":"建议"}]}，不要在 JSON 前后附加说明或 VERDICT: 行。
+仅当选择纯文本格式时，单列 VERDICT: PASS、VERDICT: CHANGES_REQUESTED 或 VERDICT: INCONCLUSIVE 中的一行，每条发现单独一行，以 [BLOCKING] 或 [ADVISORY] 开头。
 PASS 须无阻断，CHANGES_REQUESTED 须有阻断。证据不足说明缺口。请勿运行测试或修改工作区（写入、暂存、提交）。
 ```
 

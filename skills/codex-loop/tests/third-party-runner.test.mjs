@@ -56,6 +56,41 @@ test('receipt JSON, fenced JSON, Markdown findings and contradictory / malformed
     { verdict: 'PASS', findings: [{ nonsense: true }] }]) assert.equal(normalizeReceipt(raw).verdict, 'inconclusive');
 });
 
+test('receipt JSON accepts one matching verdict line and preserves the structured receipt', () => {
+  const summary = 'Literal } then {, an escaped quote \\", a backslash \\, and VERDICT: PASS';
+  for (const [verdict, severity, tail] of [
+    ['PASS', 'advisory', '\n\nVERDICT: PASS'],
+    ['Changes_Requested', 'blocking', '\r\n \tvErDiCt:\tcHaNgEs_ReQuEsTeD \t\r\n'],
+    ['INCONCLUSIVE', 'advisory', '\nVERDICT: inconclusive'],
+  ]) {
+    const findings = [{ severity, issue: 'unexpected }', evidence: summary, suggestion: 'inspect {' }];
+    const json = JSON.stringify({ verdict, summary, findings }, null, 2);
+    assert.deepEqual(normalizeReceipt(json + tail), { verdict: verdict.toLowerCase(), summary, findings, error_kind: null });
+  }
+});
+
+test('receipt JSON rejects conflicting verdicts, extra content and damaged objects', () => {
+  const json = JSON.stringify(pass);
+  const changes = JSON.stringify({ verdict: 'CHANGES_REQUESTED', findings: [{ severity: 'blocking', issue: 'bug' }] });
+  for (const raw of [json + '\nVERDICT: CHANGES_REQUESTED', changes + '\nVERDICT: PASS']) {
+    const receipt = normalizeReceipt(raw);
+    assert.deepEqual([receipt.verdict, receipt.error_kind], ['inconclusive', 'inconsistent_verdict']);
+  }
+  for (const raw of [
+    json + '\nVERDICT: PASS\nextra', json + '\nextra\nVERDICT: PASS',
+    json + '\n[BLOCKING] defect\nVERDICT: PASS', json + '\nVERDICT: PASS\n[ADVISORY] style',
+    json + '\nVERDICT: PASS\nVERDICT: PASS', json + '\n' + json + '\nVERDICT: PASS',
+    json + '\n```json\n' + json + '\n```',
+    json + ' VERDICT: PASS', json + '\nVERDICT:\nPASS', json + '\nVERDICT: UNKNOWN',
+    json.slice(0, -1) + '\nVERDICT: PASS', '{"verdict":"PASS",}\nVERDICT: PASS',
+    '{"verdict":"PASS"}\nVERDICT: PASS', '{"verdict":"UNKNOWN","findings":[]}\nVERDICT: INCONCLUSIVE',
+    '```json\n' + json + '\nVERDICT: PASS\n```',
+  ]) {
+    const receipt = normalizeReceipt(raw);
+    assert.deepEqual([receipt.verdict, receipt.error_kind], ['inconclusive', 'invalid_receipt'], raw);
+  }
+});
+
 test('DSH rejects incomplete, invalid or mixed-session output', () => {
   const first = JSON.stringify({ type: 'session', sessionId: 'abc' });
   const final = { type: 'final', sessionId: 'abc', reason: { kind: 'completed' }, text: 'VERDICT: PASS' };
@@ -446,6 +481,8 @@ test('a same-snapshot retry after process_error receives the full initial review
   const first = await runThirdParty(f);
   assert.deepEqual([first.verdict, first.error_kind, first.findings], ['inconclusive', 'process_error', []]);
   const initialPrompt = invocation().prompt;
+  assert.match(initialPrompt, /输出格式二选一，不要混用/);
+  assert.match(initialPrompt, /不要在 JSON 前后附加说明或 VERDICT: 行/);
   settings.extra_env.MOCK_EXIT = '0';
   await configAction('set-reviewer', { reviewer: 'audit', settings });
   const retry = await runThirdParty(f);
