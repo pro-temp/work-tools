@@ -102,6 +102,7 @@ $a = '{"scope":2,"risk":3,"confidence":"high","inconclusive":false,"rationale":"
 
 ```text
 只读核对快照 <snapshot_id>，目标 <目标>，验收 <条件>。阅读随附的净 diff、统计、归属警告及受影响调用方。
+仅做只读源码静态核查，不要运行测试脚本、构建或验证命令；使用 rg 时务必显式传入搜索路径（如 .），避免无路径读取 stdin 挂起。
 按上表独立评 scope 0–3 和 risk 0–4。标明真实执行路径的 file:line、调用方及风险后果。
 只输出 JSON，含 scope、risk、confidence (high/medium/low)、inconclusive (布尔)、rationale、watch_points (字符串数组)，
 已定位高风险路径时加 high_risk_path_evidence。无法判断则说明缺少的事实。规模和总分由脚本计算。
