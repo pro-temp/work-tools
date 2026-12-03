@@ -45,10 +45,13 @@
 DSH 始终以 `--profile headless` 启动，支持 `permission_mode`、`approval_policy` 和可选的只读审查补丁 `patch_file`。示例中的 `dsh-review.patch.yml` 是用户预先准备的文件，相对路径以 codex-loop 配置文件所在目录为准。可执行文件可由 `command` 指定，也可从 PATH 或 Windows 安装目录探测。
 
 - `sync_profile: "desktop"` 让独审在每次启动时读取 Desktop 的选择。也可以填写其他单段 Profile 名，允许英文字母、数字、点、下划线和连字符，排除 `.` 与 `..`。省略或设为 `null` 即关闭同步。DSH 主目录依次取非空白的 `extra_env.DSH_HOME`、进程的 `DSH_HOME`、默认目录 `~/.dsh`。
-- 启用同步时，从低到高依次应用 `$DSH_HOME/profiles/<sync_profile>/cordis.patch.yml`、可选的 `$DSH_HOME/cordis.patch.yml`、审查者的 `patch_file`。前两层只复制 `@deepseek-ai/dsh-base` 的 `agent-default-model`、`llm-pi-ai`、`llm-deepseek` 和 `llm-deepseek-account` 四个顶层配置块。DSH 原本先加载 home，再加载命令行补丁，因此临时 overlay 按 Profile、home 的顺序重放这些块。嵌套模型列表、注释与 `!!js` 保留原文。
-- 有同步块时，启动参数为 `--profile headless --patch <tempOverlay> --patch <patch_file> --json`，随后传权限参数并从 stdin 读提示。两层都没有同步块时省略第一个 `--patch`，未配置审查补丁时省略第二个。临时文件只写入系统临时目录，进程结束后清理。审查补丁最后生效，主控在该文件与 headless 预设中核对沙箱、工具权限和凭据配置。
-- 每层的 `agent-default-model.config` 整体覆盖前一层，其中 `model` 用于展示模型，`reasoningEffort` 用于展示档位。新配置省略档位时显示 `null`，仅修改 `disabled` 时沿用已有选择。回执的展示值逐字段优先取本轮 `-Model`、`-Effort`，其次取审查者的 `model`、`effort`，最后取补丁解析值。关闭同步时，补丁元数据只从 `patch_file` 提取。已有固定模型配置要改为跟随 Desktop 时，把审查补丁中的固定模型块移除，保留只读策略，并清除显式展示值。
-- `doctor` 只读检查同步文件和审查补丁，返回 `sync_profile`、`sync_patch`、当前模型与档位。同步文件不可读时，`doctor` 标为不可用，`check-config` 仍可查询，缺少显式展示值的字段为 `null`。实际送审会记录 `inconclusive / review_error`。`check-config` 更新 Viewer 读取的 `gate-state.json`，每轮回执保留送审当时的值。
+- 同步层按顺序读取 `$DSH_HOME/profiles/<sync_profile>/cordis.patch.yml` 和可选的 `$DSH_HOME/cordis.patch.yml`，重放其中 `@deepseek-ai/dsh-base` 的 `agent-default-model`、`llm-pi-ai`、`llm-deepseek`、`llm-deepseek-account` 顶层块。嵌套模型列表、注释与 `!!js` 保留原文。
+- `--profile headless` 之后依次传入同步 overlay、`patch_file`、显式模型覆写的 `--patch`，随后传 `--json`、权限参数和 `-`。每层按需添加。同步和覆写文件放在 RunDir 之外的同一系统临时目录，运行结束后清理。
+- 显式覆写 DSH 模型或档位时，运行时补丁必须同时包含 `provider` 和 `model`。模型和档位逐字段取值，本轮 `-Model` / `-Effort` 优先，其次是 `reviewer.model` / `reviewer.effort`，最后取有效模型块中的值。`provider` 取自同步层或审查补丁中最后一个定义了 `agent-default-model.config` 的块。Cordis 整块替换 config，仅改 `disabled` 的行沿用已有选择。关闭同步时只从 `patch_file` 读取模型块。
+- 例如 Desktop 已选择 provider 和 model，审查补丁只调整工具时，传 `-Effort low` 会保留这两个值，并将 `reasoningEffort` 设为 `low`。显式覆写时缺少 provider 或 model，本轮在启动前记为 `inconclusive / review_error`。通过 `sync_profile` 或 `patch_file` 提供 provider，模型也可通过 `-Model` 或 `reviewer.model` 指定。
+- 四个覆写参数均未设置时沿用原有启动参数。要完全跟随 Desktop，请清除显式模型与档位，并移除审查补丁中的固定模型块。`doctor` 只读检查同步文件和审查补丁并返回配置值。同步文件不可读时标为不可用，实际送审记为 `review_error`。`check-config` 更新 Viewer 使用的账本，每轮回执保留当次送审值。
+
+为减少静态审查的无关调用，建议在本机 `dsh-review.patch.yml` 中按实际条目 ID 设置 `disabled: true`，关闭 `session-title-llm`、`tool-todo`、`tool-goal`、`goal`、`goal-round-driver`、`command-goal`、`tool-web`、`web*`、`tool-subagent*`、`tool-agent-team`、`tool-workflow`、`workflow-ptc`。带星号的名称表示一组 ID，写补丁时逐个列出。保留 `tool-pwsh`、`tool-jobs`、`skill` / `tool-skill`。主控在审查补丁与 headless 预设中核对只读工具权限。
 
 ### CLI 适配器
 
@@ -113,6 +116,20 @@ PASS 须无阻断，CHANGES_REQUESTED 须有阻断。证据不足说明缺口。
 2. 每单独审最多两轮，申诉、超时和格式错误均占一轮。子进程超时杀整棵树，非零退出、NDJSON 会话不一致、结尾未完成或回执矛盾均记 inconclusive。工作区指纹覆盖 HEAD、status、已暂存及未暂存补丁、未跟踪内容。发生篡改标 workspace_tampered，保留日志和现场，停下让用户决定如何处理变更。
 3. 外部回执用 `gate-codex-loop.ps1 -Action record-review -RunDir $run -SnapshotId $id -ReviewJson $text`，禁止把旧回执贴到新快照。MCP 指纹取自本轮送审。第三方回执和日志分别存入 third-party-review-N.json / .log，整单状态在 gate-state.json。账本保存评分阈值和审查者标识，凭据留在配置端。
 4. 交付前执行 `gate-codex-loop.ps1 -Action finalize -RunDir $run -WorkDir $work`。已有独立实测 ID 时也可传 `-SnapshotId`。只接受 skipped_unconfigured、最新 skipped_low、最新无未决阻断的 passed，或用户明确 closed_by_user。ok 为 false 时不能宣告交付。用户明确豁免后执行 `-Action close-by-user -RunDir $run -Reason "用户决定及依据"`，保留原独审发现。若工作区又有变化，同传 `-WorkDir $work` 将豁免绑定到当前版本，随后 finalize。脚本记录阻断或无定论的回执后返回非零退出码。
+
+每次送审将已校验的 `final-diff.patch` 原样保存为 `third-party-review-N.patch`。DSH 每轮新开会话，提示始终附上完整当前净 diff、工作区路径和改动概览。上轮为 `inconclusive` 且没有发现时，下一轮按完整独立审查重试。上轮已有结论或发现时，复审按 blocking、advisory 分组列出发现。同快照申诉优先核对主控反证。快照变化且有上轮补丁时，逐文件列出新增、移出、内容变化及补丁完全一致的路径。
+
+回执与账本的 `timings_ms` 使用单调时钟，单位为整数毫秒。日志首部的 `timings_ms=<JSON>` 可直接对照同轮 stdout。
+
+| 字段 | 测量区间 |
+| --- | --- |
+| `snapshot_verify_ms` | 读取净补丁、核对 SHA-256 并重算工作区快照 |
+| `pre_fingerprint_ms` / `post_fingerprint_ms` | 启动前采集工作区指纹 / 退出后复查指纹 |
+| `dsh_startup_ms` / `review_run_ms` | spawn 至 stdout 首条 session 事件 / 该事件至进程关闭 |
+| `process_ms` | spawn 至进程关闭 |
+| `total_ms` | 进入 runner 至清理临时文件、准备写回执；MCP 计至交接，返回回执时另测退出后指纹 |
+
+未执行的阶段记为 `null`。非 DSH 或缺少 session 事件时，两项 session 分段均为 `null`。直接用 `record-review` 登记的外部回执没有 runner 计时。DSH 输出中有可计数事件时，`metrics.steps` 和 `metrics.tool_calls` 分别记录 `status/step_end` 和 `tool_call` 的次数。
 
 **用户裁决卡**
 

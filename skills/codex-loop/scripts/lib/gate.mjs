@@ -134,9 +134,12 @@ export function storeReview(runDir, state, reviewer, receipt, log, round, meta =
     raw_output: meta.raw_output ?? '',
     ...(meta.thinking ? { thinking: meta.thinking } : {}),
     ...(meta.usage ? { usage: meta.usage } : {}),
+    ...(meta.timings_ms ? { timings_ms: meta.timings_ms } : {}),
+    ...(meta.metrics ? { metrics: meta.metrics } : {}),
     ...(meta.dsh_session_id ? { dsh_session_id: meta.dsh_session_id } : {}),
   };
-  writeFileAtomic(join(runDir, `third-party-review-${round}.log`), log);
+  const header = meta.timings_ms ? 'timings_ms=' + JSON.stringify(meta.timings_ms) + '\n' : '';
+  writeFileAtomic(join(runDir, `third-party-review-${round}.log`), header + log);
   writeJson(join(runDir, `third-party-review-${round}.json`), review);
   state.third_party_reviews[round - 1] = review;
   delete state.pending_external;
@@ -152,7 +155,9 @@ function recordExternal(state, input) {
   let receipt = normalizeReceipt(input.review);
   if (pending) {
     if (pending.snapshot_id !== input.snapshotId || state.snapshot_id !== input.snapshotId) throw new Error('External review belongs to a different snapshot');
+    const postStarted = performance.now();
     const changed = workspaceChange(pending.fingerprint, pending.work_dir, ledger(input.runDir));
+    if (pending.timings_ms) pending.timings_ms.post_fingerprint_ms = Math.round(performance.now() - postStarted);
     if (changed) receipt = inconclusive('workspace_tampered', changed);
   }
   const rawText = typeof input.review === 'string' ? input.review : JSON.stringify(input.review, null, 2);
@@ -161,6 +166,7 @@ function recordExternal(state, input) {
     display_name: pending?.display_name ?? cfgRev?.display_name ?? null,
     model: nonblank(input.model) ? input.model.trim() : (pending?.model ?? cfgRev?.model ?? null),
     effort: nonblank(input.effort) ? input.effort.trim() : (pending?.effort ?? cfgRev?.effort ?? null),
+    timings_ms: pending?.timings_ms,
     raw_output: rawText,
   });
 }

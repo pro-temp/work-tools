@@ -118,7 +118,8 @@ export function readDshPatches(reviewer, patch) {
     );
     const config = mappingFields(effective?.config ?? '');
     const overlay = synced.map(({ block }) => block.endsWith('\n') ? block : block + '\n').join('');
-    return { home, syncPatch, overlay, model: scalar(config.get('model')), effort: scalar(config.get('reasoningEffort')) };
+    return { home, syncPatch, overlay, provider: scalar(config.get('provider')),
+      model: scalar(config.get('model')), effort: scalar(config.get('reasoningEffort')) };
   } catch (error) {
     return { home, syncPatch, error };
   }

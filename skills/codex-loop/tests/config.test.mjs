@@ -131,8 +131,8 @@ test('home-only LLM rows support quoted YAML scalars and Cordis name assertions'
   writeFileSync(join(home, 'cordis.patch.yml'), selection
     + '- id: agent-default-model\n  name: other-package\n  config: {model: ignored}\n'
     + '- id: agent-default-model\n  insert:\n    - id: local-tool\n');
-  const { model, effort, overlay } = readDshPatches({ sync_profile: 'desktop' }, null);
-  assert.deepEqual([model, effort], ['m#,1', 'max']);
+  const { provider, model, effort, overlay } = readDshPatches({ sync_profile: 'desktop' }, null);
+  assert.deepEqual([provider, model, effort], ["magpie's route", 'm#,1', 'max']);
   assert.equal(overlay, selection);
 });
 

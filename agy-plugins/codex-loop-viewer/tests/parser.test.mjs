@@ -171,6 +171,8 @@ test('list and detail refresh for ledger and standalone review files; summaries 
   const review = { round: 1, reviewer: 'audit', display_name: 'DSH 审查', model: 'workbuddy/deepseek-v4.1-flash', effort: 'max',
     snapshot_id: 'abc', verdict: 'changes_requested', summary: 'revise', raw_output: 'VERDICT: CHANGES_REQUESTED\n- [BLOCKING] defect',
     thinking: 'checked caller', usage: { input_tokens: 100, output_tokens: 40 },
+    timings_ms: { snapshot_verify_ms: 12, pre_fingerprint_ms: 8, dsh_startup_ms: 40, review_run_ms: 110,
+      process_ms: 150, post_fingerprint_ms: 9, total_ms: 185 }, metrics: { steps: 3, tool_calls: 5 },
     findings: [{ severity: 'blocking', issue: 'defect', evidence: 'f:2', suggestion: 'fix', internal: 'hidden-value' }] };
   const state = { schema_version: 1, snapshot_id: 'abc',
     config_snapshot: { reviewer: { id: 'audit', display_name: 'DSH 审查', adapter: 'dsh-headless', model: 'workbuddy/deepseek-v4.1-flash', effort: 'max' }, extra_env: { TOKEN: 'hidden-value' } },
@@ -193,7 +195,8 @@ test('list and detail refresh for ledger and standalone review files; summaries 
   assert.deepEqual(second.turns[0].handoff.review_responses, responses);
   assert.ok(!JSON.stringify(second.run.gate).includes('hidden-value'));
   f.write('third-party-review-1.json', review);
-  writeFileSync(join(f.run, 'third-party-review-1.log'), 'exit=0\n--- stdout ---\nVERDICT: CHANGES_REQUESTED\n');
+  writeFileSync(join(f.run, 'third-party-review-1.log'), 'timings_ms=' + JSON.stringify(review.timings_ms)
+    + '\nexit=0\n--- stdout ---\nVERDICT: CHANGES_REQUESTED\n');
   const third = await readRunDetail(entry, second.etag);
   assert.equal(third.unchanged, false);
   assert.notEqual(f.discover().gateSignature, list.gateSignature);

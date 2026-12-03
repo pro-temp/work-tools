@@ -114,8 +114,14 @@ export function reviewerPatch(reviewer) {
 
 export function reviewerSettings(reviewer) {
   const patch = reviewerPatch(reviewer);
-  const dsh = reviewer.adapter === 'dsh-headless' ? readDshPatches(reviewer, patch) : {};
-  return { patch, dsh, metadata: { model: reviewer.model ?? dsh.model ?? null, effort: reviewer.effort ?? dsh.effort ?? null } };
+  if (reviewer.adapter !== 'dsh-headless') {
+    return { patch, dsh: {}, metadata: { model: reviewer.model ?? null, effort: reviewer.effort ?? null } };
+  }
+  const dsh = readDshPatches(reviewer, patch);
+  return { patch, dsh, metadata: {
+    model: reviewer.model?.trim() ?? dsh.model ?? null,
+    effort: reviewer.effort?.trim() ?? dsh.effort ?? null,
+  } };
 }
 
 function doctor(config) {

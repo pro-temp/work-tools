@@ -7,7 +7,7 @@ import { configAction } from '../scripts/lib/config.mjs';
 import { readGate } from '../scripts/lib/gate.mjs';
 import { normalizeReceipt } from '../scripts/lib/review-receipt.mjs';
 import { parseDsh, runThirdParty } from '../scripts/lib/third-party-runner.mjs';
-import { cli, pass, profilePatch, ready } from './fixture.mjs';
+import { assessment, change, cli, pass, profilePatch, ready } from './fixture.mjs';
 
 function mockDsh(dir, source) {
   mkdirSync(dir, { recursive: true });
@@ -28,7 +28,7 @@ async function configureSync(f, options = {}) {
     const patches = args.filter((_, i) => args[i - 1] === '--patch');
     const pending = JSON.parse(readFileSync(process.env.LEDGER)).third_party_reviews.at(-1);
     writeFileSync(process.env.TRACE, JSON.stringify({ args, patches: patches.map(path => readFileSync(path, 'utf8')),
-      home: process.env.DSH_HOME, pending: [pending.model, pending.effort] }));
+      home: process.env.DSH_HOME, pending: [pending.model, pending.effort], prompt: readFileSync(0, 'utf8') }));
     console.log(JSON.stringify({ type: 'session', sessionId: 'test' }));
     console.log(JSON.stringify({ type: 'final', sessionId: 'test', reason: { kind: 'completed' }, text: 'VERDICT: PASS' }));
     process.exitCode = Number(process.env.MOCK_EXIT);
@@ -65,6 +65,30 @@ test('DSH rejects incomplete, invalid or mixed-session output', () => {
   assert.equal(parseDsh(first + '\n' + JSON.stringify(final)).verdict, 'pass');
 });
 
+test('partial DSH stdout retains valid counters and measures only an observed session', async (t) => {
+  const f = await ready(t);
+  const command = mockDsh(f.root, `
+    console.log('invalid NDJSON');
+    console.log(JSON.stringify({ type: 'status', phase: 'step_end' }));
+    console.log(JSON.stringify({ type: 'tool_call' }));
+    if (process.env.SESSION === 'yes') process.stdout.write(JSON.stringify({ type: 'session', sessionId: 'later' }));
+  `);
+  const settings = { ...cli, adapter: 'dsh-headless', command, extra_env: { SESSION: 'no' } };
+  await configAction('set-reviewer', { reviewer: 'audit', settings });
+  const first = await runThirdParty(f);
+  assert.equal(first.error_kind, 'invalid_ndjson');
+  assert.deepEqual(first.metrics, { steps: 1, tool_calls: 1 });
+  assert.equal(first.timings_ms.dsh_startup_ms, null);
+  assert.equal(first.timings_ms.review_run_ms, null);
+  assert.ok(Number.isInteger(first.timings_ms.process_ms));
+  settings.extra_env.SESSION = 'yes';
+  await configAction('set-reviewer', { reviewer: 'audit', settings });
+  const second = await runThirdParty(f);
+  assert.equal(second.error_kind, 'invalid_ndjson');
+  assert.ok(Number.isInteger(second.timings_ms.dsh_startup_ms));
+  assert.ok(Number.isInteger(second.timings_ms.review_run_ms));
+});
+
 test('DSH executable with spaces receives flags and full stdin, records final event and rejects nonzero exit', async (t) => {
   const f = await ready(t);
   const dir = join(f.root, 'Program Files', 'dsh runtime');
@@ -74,9 +98,17 @@ test('DSH executable with spaces receives flags and full stdin, records final ev
     const prompt = readFileSync(0, 'utf8');
     assert.ok(prompt.includes(process.env.EXPECT_ID) && prompt.includes('+now changed') && prompt.includes('源码静态审查') && prompt.includes('严禁运行任何测试脚本'));
     assert.deepEqual(process.argv.slice(2), ['--profile','headless','--patch',process.env.PATCH,'--json','--permission-mode','readonly','--approval-policy','never','-']);
-    console.log(JSON.stringify({type:'session',sessionId:'stable'}));
+    const session = JSON.stringify({type:'session',sessionId:'stable'});
+    process.stdout.write(session.slice(0, 5));
+    await new Promise(resolve => setTimeout(resolve, 40));
+    console.log(session.slice(5));
+    await new Promise(resolve => setTimeout(resolve, 40));
     console.log(JSON.stringify({type:'thinking',text:'checking caller contracts'}));
     console.log(JSON.stringify({type:'status',phase:'step_end',turn:1,step:1,usage:{inputTokens:120,outputTokens:45,cacheReadTokens:30}}));
+    console.log(JSON.stringify({type:'tool_call'}));
+    console.log(JSON.stringify({type:'tool_result'}));
+    console.log(JSON.stringify({type:'tool_call'}));
+    console.log(JSON.stringify({type:'status',phase:'step_start'}));
     console.log(JSON.stringify({type:'final',sessionId:'stable',reason:{kind:'completed'},text:'VERDICT: PASS\\nClean diff.'}));
     process.exitCode = Number(process.env.EXIT);
   `);
@@ -92,6 +124,19 @@ test('DSH executable with spaces receives flags and full stdin, records final ev
   assert.equal(first.raw_output, 'VERDICT: PASS\nClean diff.');
   assert.equal(first.thinking, 'checking caller contracts');
   assert.deepEqual(first.usage, { input_tokens: 120, output_tokens: 45, cached_input_tokens: 30, reasoning_output_tokens: 0 });
+  assert.deepEqual(first.metrics, { steps: 1, tool_calls: 2 });
+  assert.deepEqual(JSON.parse(readFileSync(join(f.runDir, 'third-party-review-1.json'))), first);
+  assert.deepEqual(readGate(f.runDir).third_party_reviews[0], first);
+  const timing = first.timings_ms;
+  assert.deepEqual(Object.keys(timing).sort(), ['dsh_startup_ms', 'post_fingerprint_ms', 'pre_fingerprint_ms',
+    'process_ms', 'review_run_ms', 'snapshot_verify_ms', 'total_ms']);
+  assert.ok(Object.values(timing).every(ms => Number.isInteger(ms) && ms >= 0));
+  assert.ok(timing.dsh_startup_ms >= 30 && timing.review_run_ms >= 30);
+  assert.ok(Math.abs(timing.process_ms - timing.dsh_startup_ms - timing.review_run_ms) <= 1);
+  assert.ok(timing.total_ms >= timing.process_ms);
+  const log = readFileSync(join(f.runDir, 'third-party-review-1.log'), 'utf8');
+  assert.deepEqual(JSON.parse(/^timings_ms=(.+)$/m.exec(log)[1]), timing);
+  assert.match(log.split('--- stdout ---\n')[1], /^\{"type":"session"/);
   assert.equal(readGate(f.runDir).final_status, 'passed');
   settings.extra_env.EXIT = '7';
   await configAction('set-reviewer', { reviewer: 'audit', settings });
@@ -169,19 +214,91 @@ test('home overrides the complete sync config; a disabled-only home row preserve
   assert.equal(existsSync(dirname(invocation().args[3])), false);
 });
 
-test('reviewer patch replaces config, then explicit reviewer and invocation metadata take precedence', async (t) => {
+test('explicit overrides follow the sync and review patches and replace only the effective selection', async (t) => {
   const f = await ready(t);
-  writeFileSync(profilePatch(process.env.DSH_HOME), '- id: agent-default-model\n  config:\n    model: desktop\n    reasoningEffort: max\n');
+  writeFileSync(profilePatch(process.env.DSH_HOME), '- id: agent-default-model\n  config:\n    provider: desktop\n    model: desktop\n    reasoningEffort: max\n');
   const policy = join(f.root, 'review.yml');
-  writeFileSync(policy, '- id: agent-default-model\n  config:\n    model: pinned\n');
+  writeFileSync(policy, '- id: agent-default-model\n  config:\n    provider: review-route\n    model: pinned\n');
   const { settings, invocation } = await configureSync(f, { patch_file: policy });
   const first = await runThirdParty(f);
   assert.deepEqual([first.verdict, first.model, first.effort], ['pass', 'pinned', null]);
-  Object.assign(settings, { model: 'from-config', effort: 'high' });
+  Object.assign(settings, { model: ' from-config ', effort: 'high' });
   await configAction('set-reviewer', { reviewer: 'audit', settings });
   const second = await runThirdParty({ ...f, effort: ' low ' });
   assert.deepEqual([second.verdict, second.model, second.effort], ['pass', 'from-config', 'low']);
   assert.deepEqual(invocation().pending, [second.model, second.effort]);
+  const { args, patches } = invocation();
+  const override = join(dirname(args[3]), 'override.patch.yml');
+  assert.deepEqual(args.slice(2, 9), ['--patch', args[3], '--patch', policy, '--patch', override, '--json']);
+  assert.equal(patches[2], '- id: agent-default-model\n  config:\n    provider: "review-route"\n    model: "from-config"\n    reasoningEffort: "low"\n');
+  assert.equal(existsSync(dirname(override)), false);
+});
+
+test('effort alone retains Desktop provider and model, and blank flags keep the original overlay', async (t) => {
+  const f = await ready(t);
+  const desktop = '- id: agent-default-model\n  config: {provider: "via: #1", model: desktop, reasoningEffort: high}\n';
+  writeFileSync(profilePatch(process.env.DSH_HOME), desktop);
+  const { invocation } = await configureSync(f);
+  const first = await runThirdParty({ ...f, effort: ' low ' });
+  assert.equal(first.verdict, 'pass', first.summary);
+  assert.deepEqual(invocation().patches, [desktop,
+    '- id: agent-default-model\n  config:\n    provider: "via: #1"\n    model: "desktop"\n    reasoningEffort: "low"\n']);
+  assert.equal(first.effort, 'low');
+  assert.ok(!('metrics' in first));
+  assert.equal(existsSync(dirname(invocation().args[5])), false);
+  assert.equal((await runThirdParty({ ...f, model: ' ', effort: ' ' })).effort, 'high');
+  assert.deepEqual(invocation().patches, [desktop]);
+});
+
+test('reviewer settings use the patch provider and a one-shot model remains a single quoted YAML scalar', async (t) => {
+  const f = await ready(t);
+  const policy = join(f.root, 'review.yml');
+  const policyText = '- id: agent-default-model\n  config: {provider: review-route, model: base}\n';
+  writeFileSync(policy, policyText);
+  const { invocation } = await configureSync(f, { sync_profile: null, patch_file: policy, model: ' config-model ', effort: ' high ' });
+  const first = await runThirdParty(f);
+  assert.deepEqual([first.verdict, first.model, first.effort], ['pass', 'config-model', 'high']);
+  assert.deepEqual(invocation().patches, [policyText,
+    '- id: agent-default-model\n  config:\n    provider: "review-route"\n    model: "config-model"\n    reasoningEffort: "high"\n']);
+  const model = 'quote"\\line\n- id: llm-pi-ai #\u0085more';
+  const second = await runThirdParty({ ...f, model });
+  assert.deepEqual([second.verdict, second.model, second.effort], ['pass', model, 'high']);
+  const [, patch] = invocation().patches;
+  const lines = patch.trimEnd().split('\n');
+  assert.equal(lines.length, 5);
+  assert.equal(JSON.parse(lines[3].slice('    model: '.length)), model);
+  assert.equal(existsSync(dirname(invocation().args[5])), false);
+});
+
+test('an effort override without a model consumes a review_error without launching DSH', async (t) => {
+  const f = await ready(t);
+  const policy = join(f.root, 'review.yml');
+  const policyText = '- id: agent-default-model\n  config: {provider: review-route}\n';
+  writeFileSync(policy, policyText);
+  const { settings, invocation } = await configureSync(f, { sync_profile: null, patch_file: policy });
+  const review = await runThirdParty({ ...f, effort: 'low' });
+  assert.equal(review.error_kind, 'review_error');
+  assert.match(review.summary, /-Model.*reviewer\.model/);
+  assert.equal(existsSync(settings.extra_env.TRACE), false);
+  assert.equal(review.timings_ms.process_ms, null);
+  assert.deepEqual(readGate(f.runDir).third_party_reviews, [review]);
+  assert.deepEqual(readFileSync(join(f.runDir, 'third-party-review-1.patch')), readFileSync(join(f.runDir, 'final-diff.patch')));
+  const retry = await runThirdParty({ ...f, model: 'single' });
+  assert.equal(retry.verdict, 'pass');
+  assert.deepEqual(invocation().patches, [policyText, '- id: agent-default-model\n  config:\n    provider: "review-route"\n    model: "single"\n']);
+});
+
+test('an explicit model needs a provider in the effective config, even when an earlier layer has one', async (t) => {
+  const f = await ready(t);
+  writeFileSync(profilePatch(process.env.DSH_HOME), '- id: agent-default-model\n  config: {provider: desktop, model: base}\n');
+  const policy = join(f.root, 'review.yml');
+  writeFileSync(policy, '- id: agent-default-model\n  config: {model: pinned}\n');
+  const { settings } = await configureSync(f, { patch_file: policy });
+  const review = await runThirdParty({ ...f, model: 'single' });
+  assert.deepEqual([review.verdict, review.error_kind, review.timings_ms.process_ms], ['inconclusive', 'review_error', null]);
+  assert.match(review.summary, /provider.*sync_profile.*patch_file/);
+  assert.equal(existsSync(settings.extra_env.TRACE), false);
+  assert.deepEqual(readGate(f.runDir).third_party_reviews, [review]);
 });
 
 test('a system temp directory inside RunDir cannot receive a provider overlay', async (t) => {
@@ -200,6 +317,13 @@ test('a system temp directory inside RunDir cannot receive a provider overlay', 
   assert.match(review.summary, /temporary directory outside RunDir/);
   assert.equal(existsSync(settings.extra_env.TRACE), false);
   assert.ok(readdirSync(f.runDir).every((name) => !name.startsWith('codex-loop-dsh-')));
+  const policy = join(f.root, 'review.yml');
+  writeFileSync(policy, '- id: agent-default-model\n  config: {provider: review-route, model: base}\n');
+  await configureSync(f, { sync_profile: null, patch_file: policy });
+  const overrideOnly = await runThirdParty({ ...f, model: 'explicit' });
+  assert.equal(overrideOnly.error_kind, 'review_error');
+  assert.match(overrideOnly.summary, /temporary directory outside RunDir/);
+  assert.equal(existsSync(settings.extra_env.TRACE), false);
 });
 
 test('no synchronized rows needs no overlay; a missing profile consumes a failed round before launch', async (t) => {
@@ -240,6 +364,10 @@ for (const mode of ['stdin', 'arg_inline', 'arg_file']) {
     const result = await runThirdParty({ ...f, task: 'literal {workdir} & "unicode 空格"' });
     assert.equal(result.verdict, 'pass', readFileSync(join(f.runDir, 'third-party-review-1.log'), 'utf8'));
     assert.equal(result.findings[0].severity, 'advisory');
+    assert.equal(result.timings_ms.dsh_startup_ms, null);
+    assert.equal(result.timings_ms.review_run_ms, null);
+    assert.ok(Number.isInteger(result.timings_ms.process_ms));
+    assert.ok(!('metrics' in result));
   });
 }
 
@@ -277,6 +405,21 @@ test('changing an already untracked file during review overrides even a valid PA
   assert.equal((await f.action('finalize')).ok, false);
 });
 
+test('a same-snapshot retry after process_error receives the full initial review prompt', async (t) => {
+  const f = await ready(t);
+  const { settings, invocation } = await configureSync(f, { sync_profile: null, extra_env: { MOCK_EXIT: '7' } });
+  const first = await runThirdParty(f);
+  assert.deepEqual([first.verdict, first.error_kind, first.findings], ['inconclusive', 'process_error', []]);
+  const initialPrompt = invocation().prompt;
+  settings.extra_env.MOCK_EXIT = '0';
+  await configAction('set-reviewer', { reviewer: 'audit', settings });
+  const retry = await runThirdParty(f);
+  assert.deepEqual([retry.round, retry.verdict, retry.snapshot_id], [2, 'pass', first.snapshot_id]);
+  assert.equal(invocation().prompt, initialPrompt);
+  assert.doesNotMatch(initialPrompt, /申诉复核|上轮发现|上轮阻断项/);
+  assert.ok(initialPrompt.endsWith('最终净 diff\n' + readFileSync(join(f.runDir, 'final-diff.patch'), 'utf8')));
+});
+
 test('MCP handoff pins snapshot and fingerprint; no parallel handoff or stale receipt', async (t) => {
   const f = await ready(t, { enabled: true, display_name: 'MCP', adapter: 'mcp', server_name: 'audit', tool_name: 'readonly' });
   const diff = join(f.runDir, 'final-diff.patch');
@@ -288,11 +431,68 @@ test('MCP handoff pins snapshot and fingerprint; no parallel handoff or stale re
   assert.equal(handoff.adapter_handled_by_coordinator, true);
   assert.equal(handoff.tool_name, 'readonly');
   assert.match(handoff.prompt, /最终净 diff/);
+  assert.ok(handoff.prompt.includes(f.workDir));
+  assert.ok(handoff.prompt.includes(readFileSync(join(f.runDir, 'diff-stat.txt'), 'utf8').trimEnd()));
+  assert.match(handoff.prompt, /同一步并行批量调用 read \/ grep/);
+  assert.ok(!handoff.prompt.includes(assessment.rationale) && !handoff.prompt.includes(assessment.watch_points[0]));
   await assert.rejects(runThirdParty(f), /outstanding MCP/);
   await assert.rejects(f.action('record-review', { snapshotId: 'old', review: pass }), /snapshot/);
-  assert.equal((await f.action('record-review', { snapshotId: f.snapshotId, review: pass })).verdict, 'pass');
-  await runThirdParty(f);
+  const prior = { ...change, findings: [{ severity: 'advisory', issue: 'naming' }, ...change.findings] };
+  const review = await f.action('record-review', { snapshotId: f.snapshotId, review: prior });
+  assert.equal(review.verdict, 'changes_requested');
+  assert.equal(review.timings_ms.process_ms, null);
+  assert.ok(Number.isInteger(review.timings_ms.post_fingerprint_ms));
+  const appeal = 'caller:2 已有实测';
+  const second = await runThirdParty({ ...f, appeal });
+  assert.match(second.prompt, /本轮快照与上轮完全相同（未改代码，属申诉复核）/);
+  assert.match(second.prompt, /优先逐项复核阻断项[\s\S]+blocking\n[^\n]*write regression[\s\S]+advisory\n[^\n]*naming/);
+  assert.ok(second.prompt.includes(appeal));
+  assert.ok(second.prompt.endsWith('最终净 diff\n' + original.toString('utf8')));
   f.write('tracked', 'touched by MCP\n');
   assert.equal((await f.action('record-review', { snapshotId: f.snapshotId, review: pass })).error_kind, 'workspace_tampered');
   await assert.rejects(runThirdParty(f), /Two review rounds/);
+});
+
+test('changed snapshot groups added, removed, modified and identical file patches ahead of the full diff', async (t) => {
+  const f = await ready(t, { enabled: true, display_name: 'MCP', adapter: 'mcp', server_name: 'audit', tool_name: 'readonly' });
+  f.git('config', 'core.quotePath', 'false');
+  f.write('保持 原样.txt', 'unchanged patch\n');
+  f.write('gone.txt', 'only in first review\n');
+  const first = await f.action('snapshot');
+  await runThirdParty({ ...f, snapshotId: first.snapshot_id });
+  const firstPatch = readFileSync(join(f.runDir, 'final-diff.patch'));
+  await f.action('record-review', { snapshotId: first.snapshot_id, review: change });
+  unlinkSync(join(f.workDir, 'gone.txt'));
+  f.write('tracked', 'fixed\n');
+  f.write('new file.txt', 'added\n');
+  const second = await f.action('snapshot');
+  unlinkSync(join(f.runDir, 'diff-stat.txt'));
+  const handoff = await runThirdParty({ ...f, snapshotId: second.snapshot_id });
+  const currentPatch = readFileSync(join(f.runDir, 'final-diff.patch'));
+  const [context, diff] = handoff.prompt.split('最终净 diff\n');
+  assert.match(context, /改动概览\nnew file\.txt\ntracked\n保持 原样\.txt/);
+  assert.match(context, /上轮→本轮补丁有变化的文件\n\n新增\nnew file\.txt\n\n移出\ngone\.txt\n\n补丁内容变化\ntracked\n\n与上轮补丁完全一致的文件\n保持 原样\.txt\n/);
+  assert.equal(diff, currentPatch.toString('utf8'));
+  assert.deepEqual(readFileSync(join(f.runDir, 'third-party-review-1.patch')), firstPatch);
+  assert.deepEqual(readFileSync(join(f.runDir, 'third-party-review-2.patch')), currentPatch);
+});
+
+test('a previous round without an archived patch still supplies its findings and the current full diff', async (t) => {
+  const f = await ready(t, { enabled: true, display_name: 'MCP', adapter: 'mcp', server_name: 'audit', tool_name: 'readonly' });
+  await f.action('record-review', { snapshotId: f.snapshotId, review: change });
+  f.write('tracked', 'fixed\n');
+  const second = await f.action('snapshot');
+  const { prompt } = await runThirdParty({ ...f, snapshotId: second.snapshot_id });
+  assert.ok(prompt.includes(change.findings[0].issue));
+  assert.doesNotMatch(prompt, /与上轮补丁完全一致的文件|本轮快照与上轮完全相同/);
+  assert.ok(prompt.endsWith('最终净 diff\n' + readFileSync(join(f.runDir, 'final-diff.patch'), 'utf8')));
+});
+
+test('same-snapshot re-review without appeal omits the appeal-only guidance', async (t) => {
+  const f = await ready(t, { enabled: true, display_name: 'MCP', adapter: 'mcp', server_name: 'audit', tool_name: 'readonly' });
+  await f.action('record-review', { snapshotId: f.snapshotId, review: change });
+  const { prompt } = await runThirdParty({ ...f, appeal: '   ' });
+  assert.ok(prompt.includes(change.findings[0].issue));
+  assert.doesNotMatch(prompt, /属申诉复核/);
+  assert.ok(prompt.endsWith('最终净 diff\n' + readFileSync(join(f.runDir, 'final-diff.patch'), 'utf8')));
 });
