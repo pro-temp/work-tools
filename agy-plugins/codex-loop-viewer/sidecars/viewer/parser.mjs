@@ -584,13 +584,30 @@ function sanitizeUsage(usage) {
   return Object.keys(out).length ? out : null;
 }
 
+function reviewTimestamp(value) {
+  if (typeof value !== 'string' || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/.test(value)
+    || !Number.isFinite(Date.parse(value))) return null;
+  // Date.parse normalizes impossible calendar dates such as February 30.
+  const day = value.slice(0, 10);
+  return new Date(day).toISOString().startsWith(day) ? value : null;
+}
+
+function reviewCounters(source, keys, nullable = false) {
+  const counts = {};
+  for (const key of keys) {
+    const value = source?.[key];
+    if ((Number.isSafeInteger(value) && value >= 0) || (nullable && value === null)) counts[key] = value;
+  }
+  return Object.keys(counts).length ? counts : null;
+}
+
 function gateSummary(manifest, detailed = false) {
   const path = manifest.files.get('gate-state.json');
   if (!path) return null;
   const state = readCachedJson(path);
   if (!state || state.schema_version !== 1 || !Array.isArray(state.third_party_reviews)
     || state.third_party_reviews.some((r) => !Array.isArray(r?.findings) || r.findings.some((f) => typeof f?.severity !== 'string'))) {
-    return { final_status: 'inconclusive', final_reason: '无法读取门禁账本', third_party_reviews: [] };
+    return { final_status: 'inconclusive', review_in_progress: false, final_reason: '无法读取门禁账本', third_party_reviews: [] };
   }
   const cfgRev = state.config_snapshot?.reviewer;
   const reviewer = cfgRev && typeof cfgRev === 'object' ? {
@@ -602,6 +619,7 @@ function gateSummary(manifest, detailed = false) {
   } : null;
   const summary = {
     final_status: state.final_status,
+    review_in_progress: state.final_status === 'pending_review' && state.third_party_reviews.at(-1)?.error_kind === 'awaiting_receipt',
     snapshot_id: state.snapshot_id,
     volume: state.volume_metrics?.volume,
     scope: state.assessment?.scope,
@@ -615,10 +633,19 @@ function gateSummary(manifest, detailed = false) {
     ...summary,
     final_reason: state.final_reason,
     third_party_reviews: state.third_party_reviews.map((r) => {
-      const display = decodeReviewDisplay(r, r.adapter ?? (reviewer && reviewer.id === r.reviewer ? reviewer.adapter : undefined));
+      const adapter = r.adapter ?? (reviewer && reviewer.id === r.reviewer ? reviewer.adapter : undefined);
+      const display = decodeReviewDisplay(r, adapter);
       return {
         round: r.round,
         reviewer: r.reviewer,
+        adapter: ['dsh-headless', 'cli', 'mcp'].includes(adapter) ? adapter : null,
+        started_at: reviewTimestamp(r.started_at),
+        review_started_at: reviewTimestamp(r.review_started_at),
+        finished_at: reviewTimestamp(r.finished_at),
+        timings_ms: reviewCounters(r.timings_ms, ['snapshot_verify_ms', 'pre_fingerprint_ms', 'startup_ms',
+          'review_run_ms', 'process_ms', 'post_fingerprint_ms', 'total_ms'], true),
+        metrics: reviewCounters(r.metrics, ['steps', 'tool_calls']),
+        reviewer_session_id: typeof r.reviewer_session_id === 'string' && r.reviewer_session_id.trim() ? r.reviewer_session_id : null,
         display_name: typeof r.display_name === 'string' && r.display_name ? r.display_name : (reviewer?.id === r.reviewer ? reviewer.display_name : null),
         model: typeof r.model === 'string' && r.model ? r.model : null,
         effort: typeof r.effort === 'string' && r.effort ? r.effort : null,

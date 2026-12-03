@@ -221,6 +221,71 @@ test('list and detail refresh for ledger and standalone review files; summaries 
   }
 });
 
+test('gate polling distinguishes a queued review, startup, ready session and final receipt', async (t) => {
+  const f = fixture(t);
+  const state = { final_status: 'pending_review', third_party_reviews: [] };
+  writeGate(f.run, state);
+  const entry = f.discover();
+  let detail = await readRunDetail(entry);
+  assert.equal(entry.gate.review_in_progress, false);
+  async function advance(active) {
+    writeGate(f.run, state);
+    const list = f.discover();
+    assert.equal(list.gate.review_in_progress, active);
+    assert.notEqual(list.gateSignature, detail.run.gateSignature);
+    const next = await readRunDetail(entry, detail.etag);
+    assert.notEqual(next.etag, detail.etag);
+    assert.equal(next.run.gateSignature, list.gateSignature);
+    assert.equal(next.run.gate.review_in_progress, active);
+    assert.equal((await readRunDetail(entry, next.etag)).unchanged, true);
+    detail = next;
+    return next.run.gate.third_party_reviews.at(-1);
+  }
+  const round = { ...review, adapter: 'dsh-headless', error_kind: 'awaiting_receipt', verdict: 'inconclusive',
+    started_at: '2026-01-01T00:00:00.000Z', timings_ms: { snapshot_verify_ms: 14, startup_ms: null } };
+  state.third_party_reviews.push(round);
+  const initial = await advance(true);
+  assert.equal(initial.adapter, round.adapter);
+  assert.equal(initial.started_at, round.started_at);
+  assert.equal(initial.review_started_at, null);
+  assert.deepEqual(initial.timings_ms, round.timings_ms);
+  round.review_started_at = '2026-01-01T00:00:01.000Z';
+  Object.assign(round.timings_ms, { pre_fingerprint_ms: 20, startup_ms: 950 });
+  const ready = await advance(true);
+  assert.equal(ready.review_started_at, round.review_started_at);
+  assert.deepEqual(ready.timings_ms, round.timings_ms);
+  Object.assign(round, { verdict: 'pass', error_kind: null, finished_at: '2026-01-01T00:00:02.000Z',
+    reviewer_session_id: 'dsh-123', metrics: { steps: 0, tool_calls: 2 } });
+  Object.assign(round.timings_ms, { review_run_ms: 900, process_ms: 1850, post_fingerprint_ms: 16, total_ms: 2000 });
+  state.final_status = 'passed';
+  const final = await advance(false);
+  for (const key of ['started_at', 'review_started_at', 'finished_at', 'timings_ms', 'metrics', 'reviewer_session_id']) {
+    assert.deepEqual(final[key], round[key], key);
+  }
+});
+
+test('legacy and malformed review metadata omit unavailable values and preserve zero counters', async (t) => {
+  const f = fixture(t);
+  writeGate(f.run, { final_status: 'pending_review', third_party_reviews: [
+    { ...review, error_kind: 'awaiting_receipt' },
+    { ...review, round: 2, adapter: 'unknown', reviewer_session_id: '  ', started_at: 0,
+      review_started_at: '2026-02-30T00:00:00Z', finished_at: 'tomorrow',
+      timings_ms: { total_ms: '200', startup_ms: -1, process_ms: 1.5, unused_ms: 10, post_fingerprint_ms: 0 },
+      metrics: { steps: -2, tool_calls: 0, unrelated: 5 } },
+  ] });
+  const { run } = await readRunDetail(f.discover());
+  assert.equal(run.gate.review_in_progress, false);
+  const [legacy, invalid] = run.gate.third_party_reviews;
+  for (const field of ['adapter', 'started_at', 'review_started_at', 'finished_at', 'reviewer_session_id']) {
+    assert.equal(legacy[field], null, field);
+    assert.equal(invalid[field], null, field);
+  }
+  assert.equal(legacy.timings_ms, null);
+  assert.equal(legacy.metrics, null);
+  assert.deepEqual(invalid.timings_ms, { post_fingerprint_ms: 0 });
+  assert.deepEqual(invalid.metrics, { tool_calls: 0 });
+});
+
 test('a pruned status with an archived rollout keeps remaining gate artifacts in the refresh and Raw paths', async (t) => {
   const f = fixture(t);
   const sid = '00000000-0000-4000-8000-000000000001';

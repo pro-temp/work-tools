@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import test from 'node:test';
@@ -92,17 +92,31 @@ test('partial DSH stdout retains valid counters and measures only an observed se
 
 test('DSH executable with spaces receives flags and full stdin, records final event and rejects nonzero exit', async (t) => {
   const f = await ready(t);
+  const nested = join(f.workDir, 'review ledger');
+  renameSync(f.runDir, nested);
+  f.runDir = nested;
   const dir = join(f.root, 'Program Files', 'dsh runtime');
   const command = mockDsh(dir, `
-    import { readFileSync } from 'node:fs';
+    import { readFileSync, writeFileSync } from 'node:fs';
     import assert from 'node:assert/strict';
     const prompt = readFileSync(0, 'utf8');
     assert.ok(prompt.includes(process.env.EXPECT_ID) && prompt.includes('+now changed') && prompt.includes('源码静态审查') && prompt.includes('严禁运行任何测试脚本'));
     assert.deepEqual(process.argv.slice(2), ['--profile','headless','--patch',process.env.PATCH,'--json','--permission-mode','readonly','--approval-policy','never','-']);
+    const readRound = () => JSON.parse(readFileSync(process.env.LEDGER)).third_party_reviews.at(-1);
+    const initial = readRound();
     const session = JSON.stringify({type:'session',sessionId:'stable'});
     process.stdout.write(session.slice(0, 5));
     await new Promise(resolve => setTimeout(resolve, 40));
     console.log(session.slice(5));
+    const deadline = Date.now() + 5000;
+    let ready = readRound();
+    while (!ready.review_started_at && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 10));
+      ready = readRound();
+    }
+    assert.ok(ready.review_started_at, 'session must reach the ledger before the final event');
+    writeFileSync(process.env.TRACE, JSON.stringify({ initial, ready }));
+    console.log(session);
     await new Promise(resolve => setTimeout(resolve, 40));
     console.log(JSON.stringify({type:'thinking',text:'checking caller contracts'}));
     console.log(JSON.stringify({type:'status',phase:'step_end',turn:1,step:1,usage:{inputTokens:120,outputTokens:45,cacheReadTokens:30}}));
@@ -116,7 +130,7 @@ test('DSH executable with spaces receives flags and full stdin, records final ev
   const patch = join(dir, 'read only.yml');
   writeFileSync(patch, '- id: agent-default-model\n  config:\n    provider: magpie\n    model: workbuddy/deepseek-v4.1-flash\n    reasoningEffort: max\n');
   const settings = { ...cli, adapter: 'dsh-headless', command, patch_file: patch, permission_mode: 'readonly', approval_policy: 'never',
-    extra_env: { EXPECT_ID: f.snapshotId, PATCH: patch, EXIT: '0' } };
+    extra_env: { EXPECT_ID: f.snapshotId, PATCH: patch, EXIT: '0', LEDGER: join(f.runDir, 'gate-state.json'), TRACE: join(f.root, 'progress.json') } };
   await configAction('set-reviewer', { reviewer: 'audit', settings });
   const first = await runThirdParty(f);
   assert.equal(first.verdict, 'pass', readFileSync(join(f.runDir, 'third-party-review-1.log'), 'utf8'));
@@ -124,6 +138,21 @@ test('DSH executable with spaces receives flags and full stdin, records final ev
   assert.equal(first.effort, 'max');
   assert.equal(first.raw_output, 'VERDICT: PASS\nClean diff.');
   assert.equal(first.reviewer_session_id, 'stable');
+  const { initial, ready: live } = JSON.parse(readFileSync(settings.extra_env.TRACE));
+  assert.equal(initial.error_kind, 'awaiting_receipt');
+  assert.equal(initial.started_at, new Date(initial.started_at).toISOString());
+  assert.ok(Number.isInteger(initial.timings_ms.snapshot_verify_ms));
+  assert.equal(initial.review_started_at, undefined);
+  assert.equal(initial.timings_ms.startup_ms, null);
+  assert.equal(live.error_kind, 'awaiting_receipt');
+  assert.equal(live.started_at, initial.started_at);
+  assert.equal(live.review_started_at, new Date(live.review_started_at).toISOString());
+  assert.ok(Number.isInteger(live.timings_ms.pre_fingerprint_ms));
+  assert.ok(Number.isInteger(live.timings_ms.startup_ms));
+  assert.deepEqual([first.started_at, first.review_started_at, first.timings_ms.startup_ms],
+    [initial.started_at, live.review_started_at, live.timings_ms.startup_ms]);
+  assert.equal(first.finished_at, new Date(first.finished_at).toISOString());
+  assert.ok(first.started_at <= first.review_started_at && first.review_started_at <= first.finished_at);
   assert.equal(first.thinking, 'checking caller contracts');
   assert.deepEqual(first.usage, { input_tokens: 120, output_tokens: 45, cached_input_tokens: 30, reasoning_output_tokens: 0 });
   assert.deepEqual(first.metrics, { steps: 1, tool_calls: 2 });
@@ -143,7 +172,7 @@ test('DSH executable with spaces receives flags and full stdin, records final ev
   settings.extra_env.EXIT = '7';
   await configAction('set-reviewer', { reviewer: 'audit', settings });
   assert.equal((await runThirdParty(f)).error_kind, 'process_error');
-  assert.equal((await f.action('finalize')).ok, false);
+  assert.equal((await f.action('finalize', { runDir: nested })).ok, false);
 });
 
 test('sync_profile forwards only the raw LLM rows before the readonly patch and refreshes every round', async (t) => {
@@ -370,6 +399,8 @@ for (const mode of ['stdin', 'arg_inline', 'arg_file']) {
     assert.equal(result.findings[0].severity, 'advisory');
     assert.equal(result.timings_ms.startup_ms, null);
     assert.equal(result.timings_ms.review_run_ms, null);
+    assert.equal(result.review_started_at, undefined);
+    assert.ok(Date.parse(result.finished_at) >= Date.parse(result.started_at));
     assert.ok(Number.isInteger(result.timings_ms.process_ms));
     assert.ok(!('metrics' in result));
   });
@@ -432,6 +463,10 @@ test('MCP handoff pins snapshot and fingerprint; no parallel handoff or stale re
   await assert.rejects(runThirdParty(f), /Stale workspace or final-diff/);
   writeFileSync(diff, original);
   const handoff = await runThirdParty(f);
+  const state = readGate(f.runDir);
+  const startedAt = state.third_party_reviews[0].started_at;
+  assert.equal(startedAt, new Date(startedAt).toISOString());
+  assert.equal(state.pending_external.started_at, startedAt);
   assert.equal(handoff.adapter_handled_by_coordinator, true);
   assert.equal(handoff.tool_name, 'readonly');
   assert.match(handoff.prompt, /最终净 diff/);
@@ -445,6 +480,11 @@ test('MCP handoff pins snapshot and fingerprint; no parallel handoff or stale re
   const prior = { ...change, findings: [{ severity: 'advisory', issue: 'naming' }, ...change.findings] };
   const review = await f.action('record-review', { snapshotId: f.snapshotId, review: prior });
   assert.equal(review.verdict, 'changes_requested');
+  assert.equal(review.started_at, startedAt);
+  assert.ok(Date.parse(review.finished_at) >= Date.parse(startedAt));
+  assert.equal(review.review_started_at, undefined);
+  assert.deepEqual(readGate(f.runDir).third_party_reviews[0], review);
+  assert.deepEqual(JSON.parse(readFileSync(join(f.runDir, 'third-party-review-1.json'))), review);
   assert.equal(review.timings_ms.process_ms, null);
   assert.ok(Number.isInteger(review.timings_ms.post_fingerprint_ms));
   const appeal = 'caller:2 已有实测';

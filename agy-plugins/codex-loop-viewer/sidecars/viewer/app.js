@@ -39,6 +39,7 @@
   const renderedTurnSigs = new Map(); // turnId -> signature string
 
   let pollTimer = null;
+  let reviewClock = null;
   let toastTimer = null;
   let inFlight = false;
   let pendingPoll = false;
@@ -142,7 +143,11 @@
     const s = Date.parse(startIso || '');
     if (!s) return '';
     const e = Date.parse(endIso || '') || Date.now();
-    const sec = Math.max(0, Math.round((e - s) / 1000));
+    return fmtElapsed(e - s);
+  }
+
+  function fmtElapsed(ms) {
+    const sec = Math.max(0, Math.round(ms / 1000));
     if (sec < 60) return `${sec}s`;
     return `${Math.floor(sec / 60)}m ${sec % 60}s`;
   }
@@ -185,7 +190,7 @@
   function gatePill(gate) {
     const labels = {
       skipped_unconfigured: ['免独审·未配置', ''], skipped_low: ['免独审·低分', ''],
-      pending_score: ['待独审', 'warn'], pending_review: ['待独审', 'warn'], passed: ['独审通过', 'ok'],
+      pending_score: ['待独审', 'warn'], pending_review: gate?.review_in_progress ? ['独审中', 'running'] : ['待独审', 'warn'], passed: ['独审通过', 'ok'],
       blocked: ['独审阻塞', 'err'], inconclusive: ['独审阻塞', 'err'], needs_user: ['独审阻塞', 'warn'],
       closed_by_user: ['人工收口', 'perm'],
     };
@@ -793,6 +798,55 @@
     return `<span class="${pillClass} model"${title}>${inner}</span>`;
   }
 
+  function liveReviewTiming(r) {
+    if (!r.started_at) return '';
+    const clock = (iso) => `<span data-elapsed-from="${Date.parse(iso)}">${fmtElapsed(Date.now() - Date.parse(iso))}</span>`;
+    const starting = r.adapter === 'dsh-headless' && !r.review_started_at;
+    const parts = [`${starting ? '启动中' : '已运行'} ${clock(r.started_at)}`];
+    if (r.timings_ms?.startup_ms != null) parts.push(`启动 ${fmtElapsed(r.timings_ms.startup_ms)}`);
+    if (r.review_started_at) parts.push(`审查中 ${clock(r.review_started_at)}`);
+    return `<span class="review-timing">${parts.join(' · ')}</span>`;
+  }
+
+  function syncReviewClock() {
+    clearInterval(reviewClock);
+    reviewClock = null;
+    if (document.hidden) return;
+    const nodes = elApp.querySelectorAll('[data-elapsed-from]');
+    if (!nodes.length) return;
+    const tick = () => {
+      const now = Date.now();
+      for (const node of nodes) node.firstChild.data = fmtElapsed(now - Number(node.dataset.elapsedFrom));
+    };
+    tick();
+    reviewClock = setInterval(tick, 1000);
+  }
+
+  function finishedReviewTiming(r) {
+    const t = r.timings_ms;
+    const parts = [];
+    const details = [];
+    // The MCP runner measures only the handoff. Its two ledger timestamps span the external call.
+    if (r.adapter === 'mcp' && r.started_at && r.finished_at) {
+      parts.push(`总耗时 ${fmtElapsed(Date.parse(r.finished_at) - Date.parse(r.started_at))}`);
+    }
+    if (t) {
+      if (t.total_ms != null) {
+        if (r.adapter === 'mcp') details.push(`交接 ${t.total_ms}ms`);
+        else parts.push(`总耗时 ${fmtElapsed(t.total_ms)}`);
+      }
+      if (t.startup_ms != null) parts.push(`启动 ${fmtElapsed(t.startup_ms)}`);
+      if (t.review_run_ms != null) parts.push(`审查 ${fmtElapsed(t.review_run_ms)}`);
+      if (t.process_ms != null && t.review_run_ms == null) parts.push(`进程 ${fmtElapsed(t.process_ms)}`);
+      for (const [key, label] of [['snapshot_verify_ms', '快照校验'], ['pre_fingerprint_ms', '审查前指纹'],
+        ['post_fingerprint_ms', '审查后指纹'], ['process_ms', '进程']]) {
+        if (t[key] != null) details.push(`${label} ${t[key]}ms`);
+      }
+    }
+    const visible = (parts.length ? parts : details).join(' · ');
+    return visible ? `<div class="review-timing" title="${details.join(' · ')}">${visible}</div>` : '';
+  }
+
   function renderGate(run) {
     const g = run.gate;
     if (!g) return '';
@@ -813,16 +867,17 @@
       inconclusive: ['无定论', 'warn'],
     };
     const verdictMeta = (v) => (Object.hasOwn(verdictMap, v) ? verdictMap[v] : [v || '未知', 'warn']);
-    const showTopReason = g.final_reason && (!latestReview || g.final_reason !== latestReview.summary);
+    const showTopReason = !g.review_in_progress && g.final_reason && (!latestReview || g.final_reason !== latestReview.summary);
     return `<details class="block gate-detail" data-key="${esc(key)}"${openAttr(key, ['blocked', 'inconclusive', 'needs_user'].includes(g.final_status))}>
-      <summary><span class="summary-label">${title}${g.reviewer?.display_name ? ` · ${esc(g.reviewer.display_name)}` : ''}</span>${summaryModelBadge ? `<span class="summary-meta">${summaryModelBadge}</span>` : ''}</summary>
+      <summary><span class="summary-label">${title}${g.reviewer?.display_name ? ` · ${esc(g.reviewer.display_name)}` : ''}</span>${g.review_in_progress ? liveReviewTiming(latestReview) : ''}${summaryModelBadge ? `<span class="summary-meta">${summaryModelBadge}</span>` : ''}</summary>
       <div class="handoff-body">
         ${scores ? `<div class="gate-scores">${scores}</div>` : ''}
         ${g.snapshot_id ? `<div class="gate-snapshot">snapshot_id <code>${esc(g.snapshot_id)}</code></div>` : ''}
         ${showTopReason ? `<div class="gate-summary-text">${esc(g.final_reason)}</div>` : ''}
         ${g.third_party_reviews.map((r) => {
           const revTitle = r.display_name && r.display_name !== r.reviewer ? `${r.display_name} (${r.reviewer})` : r.reviewer;
-          const [vText, vCls] = verdictMeta(r.verdict);
+          const active = g.review_in_progress && r === latestReview;
+          const [vText, vCls] = active ? ['独审中', 'running'] : verdictMeta(r.verdict);
           const modelBadge = renderReviewerModelBadge(r.model || g.reviewer?.model, r.effort || g.reviewer?.effort, 'pill xs');
           const tok = fmtTokens(r.usage);
           const outKey = `${run.id}:gate-r${r.round}:output`;
@@ -832,13 +887,17 @@
           return `<section class="handoff-card"><div class="meta-row">
             <strong>第 ${esc(r.round)} 轮 · ${esc(revTitle)}</strong>
             <span class="pill ${vCls}">${esc(vText)}</span>
-            ${r.error_kind ? `<span class="pill xs err">${esc(r.error_kind)}</span>` : ''}
+            ${!active && r.error_kind ? `<span class="pill xs err">${esc(r.error_kind)}</span>` : ''}
             ${modelBadge}
             ${tok ? `<span class="meta-tok">${esc(tok)}</span>` : ''}
+            ${r.metrics?.steps != null ? `<span>${r.metrics.steps} 步</span>` : ''}
+            ${r.metrics?.tool_calls != null ? `<span>工具调用 ${r.metrics.tool_calls} 次</span>` : ''}
             ${r.rawFile ? raw('third_party_review', r.rawFile, '审查 JSON') : ''}
             ${r.logFile ? raw('third_party_log', r.logFile, '完整日志') : ''}</div>
             <div class="gate-snapshot"><code>${esc(r.snapshot_id)}</code></div>
-            ${r.summary ? `<div class="gate-summary-text">${esc(r.summary)}</div>` : ''}
+            ${active ? '' : finishedReviewTiming(r)}
+            ${r.reviewer_session_id ? `<div class="gate-snapshot">审查会话 <code>${esc(r.reviewer_session_id)}</code></div>` : ''}
+            ${!active && r.summary ? `<div class="gate-summary-text">${esc(r.summary)}</div>` : ''}
             ${r.findings.map((f) => {
               const isBlock = f.severity === 'blocking';
               return `<div class="gate-finding">
@@ -960,12 +1019,13 @@
       const headerSig = JSON.stringify([
         run.title, run.taskKind, run.workDir, run.worktreePath, run.subtaskId, run.batchId,
         run.effectiveState, run.mode, run.model, run.effort,
-        run.gateSignature,
+        run.gateDir, run.gate,
         run.serviceTier, run.metaSource, run.metaTurnNumber, run.sessionId, run.rolloutOnly, detail.turns.length,
       ]);
       if (headerSig !== renderedHeaderSig) {
         renderedHeaderSig = headerSig;
         headerSlot.innerHTML = renderHeaderHtml(run, detail.turns.length);
+        syncReviewClock();
       }
 
       // Incrementally patch ONLY turns whose content actually changed, keeping earlier turns' DOM, scroll, focus & selection intact.
@@ -1035,6 +1095,7 @@
     currentEtag = '';
     currentDetail = null;
     elApp.innerHTML = html;
+    syncReviewClock();
   }
 
   async function openCodexSession(sessionId) {
@@ -1186,7 +1247,7 @@
         selectedRunId = runsPayload.defaultRunId || runsList[0].id;
         currentEtag = '';
         userPickedRun = false;
-      } else if (!userPickedRun && currentSelected.effectiveState !== 'running' && runsPayload.defaultRunId && runsPayload.defaultRunId !== selectedRunId) {
+      } else if (!userPickedRun && currentSelected.effectiveState !== 'running' && !currentSelected.gate?.review_in_progress && runsPayload.defaultRunId && runsPayload.defaultRunId !== selectedRunId) {
         const newestInConv = runsList.find((r) => r.id === runsPayload.defaultRunId && r.scope === 'conversation');
         if (newestInConv) {
           selectedRunId = newestInConv.id;
@@ -1230,7 +1291,8 @@
         pendingPoll = false;
         pollTimer = setTimeout(poll, 0);
       } else {
-        const isRunning = currentDetail?.run?.effectiveState === 'running' || runsList.some((r) => r.effectiveState === 'running');
+        const isRunning = currentDetail?.run?.effectiveState === 'running' || currentDetail?.run.gate?.review_in_progress
+          || runsList.some((r) => r.effectiveState === 'running' || r.gate?.review_in_progress);
         pollTimer = setTimeout(poll, isRunning ? FAST_POLL_MS : IDLE_POLL_MS);
       }
     }
@@ -1368,6 +1430,7 @@
   });
 
   document.addEventListener('visibilitychange', () => {
+    syncReviewClock();
     if (!document.hidden) requestPoll(false);
   });
 

@@ -128,6 +128,8 @@ PASS 须无阻断，CHANGES_REQUESTED 须有阻断。证据不足说明缺口。
 
 每次送审将已校验的 `final-diff.patch` 原样保存为 `third-party-review-N.patch`。每轮提示均附上完整当前净 diff、工作区路径和改动概览。上轮为 `inconclusive` 且没有发现时，下一轮按完整独立审查重试。上轮已有结论或发现时，复审按 blocking、advisory 分组列出发现。同快照申诉优先核对主控反证。快照变化且有上轮补丁时，逐文件列出新增、移出、内容变化及补丁完全一致的路径。
 
+送审前，runner 将本轮占位、进入 runner 的 `started_at` 和快照校验耗时写入账本。适配器首次报告就绪时，runner 再写一次账本，记录 `review_started_at`、`pre_fingerprint_ms` 和 `startup_ms`。收尾时，本轮 JSON 与账本保留这些字段并记录 `finished_at`。三个时间戳均为 ISO 8601 UTC。MCP 交接也保留 `started_at`，到登记外部回执时记录 `finished_at`，两者之差包含等待外部工具的时间。
+
 回执与账本的 `timings_ms` 使用单调时钟，单位为整数毫秒。日志首部的 `timings_ms=<JSON>` 可直接对照同轮 stdout。
 
 | 字段 | 测量区间 |

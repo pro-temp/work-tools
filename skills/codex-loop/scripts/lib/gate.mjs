@@ -137,6 +137,8 @@ export function storeReview(runDir, state, reviewer, receipt, log, round, meta =
     snapshot_id: state.snapshot_id,
     ...receipt,
     raw_output: meta.raw_output ?? '',
+    ...(meta.started_at ? { started_at: meta.started_at, finished_at: new Date().toISOString() } : {}),
+    ...(meta.review_started_at ? { review_started_at: meta.review_started_at } : {}),
     ...(meta.thinking ? { thinking: meta.thinking } : {}),
     ...(meta.usage ? { usage: meta.usage } : {}),
     ...(meta.timings_ms ? { timings_ms: meta.timings_ms } : {}),
@@ -174,6 +176,7 @@ function recordExternal(state, input) {
     model: nonblank(input.model) ? input.model.trim() : (pending?.model ?? cfgRev?.model ?? null),
     effort: nonblank(input.effort) ? input.effort.trim() : (pending?.effort ?? cfgRev?.effort ?? null),
     timings_ms: pending?.timings_ms,
+    started_at: pending?.started_at,
     raw_output: rawText,
   });
 }

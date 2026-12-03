@@ -99,7 +99,7 @@ function captureReviewFingerprint(workDir, excluded, timings) {
   }
 }
 
-async function execute(command, args, stdin, { env, timeoutSec, cwd, liveLogPath, observeStdoutLine, timings }) {
+async function execute(command, args, stdin, { env, timeoutSec, cwd, liveLogPath, observeStdoutLine, onReady, timings }) {
   const started = performance.now();
   const child = launch(command, args, { cwd, env,
     windowsHide: true, detached: process.platform !== 'win32', stdio: ['pipe', 'pipe', 'pipe'] });
@@ -114,7 +114,15 @@ async function execute(command, args, stdin, { env, timeoutSec, cwd, liveLogPath
   function observeLine() {
     const line = Buffer.concat(lineParts).toString('utf8');
     lineParts.length = 0;
-    if (observeStdoutLine(line)) sessionAt = performance.now();
+    if (observeStdoutLine(line)) {
+      sessionAt = performance.now();
+      timings.startup_ms = Math.round(sessionAt - started);
+      try {
+        onReady();
+      } catch (error) {
+        failure = error; // Surface ledger I/O failures after the child and its pipes close.
+      }
+    }
   }
   child.stdout.on('data', (chunk) => {
     stdout.push(chunk);
@@ -160,7 +168,6 @@ async function execute(command, args, stdin, { env, timeoutSec, cwd, liveLogPath
     const closedAt = performance.now();
     timings.process_ms = Math.round(closedAt - started);
     if (sessionAt !== undefined) {
-      timings.startup_ms = Math.round(sessionAt - started);
       timings.review_run_ms = Math.round(closedAt - sessionAt);
     }
     return { code, timedOut, failure, stdout: Buffer.concat(stdout).toString(), stderr: Buffer.concat(stderr).toString() };
@@ -172,6 +179,7 @@ async function execute(command, args, stdin, { env, timeoutSec, cwd, liveLogPath
 
 export async function runThirdParty(input) {
   const started = performance.now();
+  const startedAt = new Date().toISOString();
   const runDir = resolve(input.runDir);
   const workDir = resolve(input.workDir);
   return withGate(runDir, async () => {
@@ -196,17 +204,18 @@ export async function runThirdParty(input) {
     writeFileAtomic(join(runDir, `third-party-review-${round}.patch`), patch);
     const metadata = adapter.resolveMetadata(reviewer, { configDir });
     const reviewMeta = {
+      round, reviewer: id, snapshot_id: state.snapshot_id,
       adapter: reviewer.adapter,
       display_name: reviewer.display_name,
       model: nonblank(input.model) ? input.model.trim() : metadata.model,
       effort: nonblank(input.effort) ? input.effort.trim() : metadata.effort,
       timings_ms: timings,
+      started_at: startedAt,
+      ...inconclusive('awaiting_receipt', 'Awaiting independent review receipt'),
       raw_output: '',
     };
     // Reserve the attempt before dispatch so a coordinator crash cannot refund a used round.
-    state.third_party_reviews.push({ round, reviewer: id, adapter: reviewer.adapter, display_name: reviewMeta.display_name,
-      model: reviewMeta.model, effort: reviewMeta.effort, snapshot_id: state.snapshot_id,
-      ...inconclusive('awaiting_receipt', 'Awaiting independent review receipt'), raw_output: '' });
+    state.third_party_reviews.push(reviewMeta);
     state.final_status = 'pending_review';
     state.final_reason = 'Awaiting independent review';
     saveGate(runDir, state);
@@ -223,7 +232,7 @@ export async function runThirdParty(input) {
         timings.total_ms = Math.round(performance.now() - started);
         state.pending_external = { round, reviewer: id, adapter: reviewer.adapter, display_name: reviewMeta.display_name,
           model: reviewMeta.model, effort: reviewMeta.effort, work_dir: workDir, snapshot_id: state.snapshot_id,
-          fingerprint, timings_ms: timings };
+          fingerprint, started_at: startedAt, timings_ms: timings };
         saveGate(runDir, state);
         const { handledByCoordinator, ...handoff } = prepared;
         return { adapter_handled_by_coordinator: handledByCoordinator, reviewer: id, display_name: reviewMeta.display_name,
@@ -235,6 +244,10 @@ export async function runThirdParty(input) {
       let result;
       try {
         result = await execute(command, args, stdin, { env, timeoutSec: reviewer.timeout_sec, cwd: workDir, observeStdoutLine, timings,
+          onReady() {
+            reviewMeta.review_started_at = new Date().toISOString();
+            saveGate(runDir, state);
+          },
           liveLogPath: join(runDir, `third-party-review-${round}.log`) });
       } finally {
         const postStarted = performance.now();

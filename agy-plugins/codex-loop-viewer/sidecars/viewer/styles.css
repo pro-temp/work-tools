@@ -130,6 +130,9 @@ html, body {
 .run-list button:hover, .run-list button[aria-current="true"] { background: var(--surface-2); }
 .gate-pill { flex-shrink: 0; }
 .gate-detail { margin-top: 8px; overflow-wrap: anywhere; }
+.gate-detail > summary { flex-wrap: wrap; }
+.review-timing { color: var(--dim); font-size: 12px; font-variant-numeric: tabular-nums; }
+.gate-detail > summary > .review-timing { order: 1; flex-basis: 100%; }
 .gate-scores { display: flex; flex-wrap: wrap; gap: 4px 12px; }
 .gate-snapshot { color: var(--dim); overflow-wrap: anywhere; }
 .gate-finding { border-top: 1px solid var(--line); padding-top: 6px; margin-top: 6px; display: flex; flex-direction: column; gap: 3px; white-space: pre-wrap; }
