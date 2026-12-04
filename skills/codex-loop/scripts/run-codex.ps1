@@ -417,6 +417,20 @@ try {
     $statusFile = Join-Path $RunDir "$turnTag.status.json"
     # Publish a minimal active running status before releasing the cleanup lock so concurrent cleanup can never delete this dir.
     $bootStatus = [ordered]@{ state = 'running'; runner_pid = $PID; started_at = (Get-Date).ToString('o') }
+    if ($ReportStartup) {
+        $viewerConfig = Join-Path $HOME '.gemini/config/config.json'
+        try {
+            if ([IO.File]::Exists($viewerConfig)) {
+                $plugins = ([IO.File]::ReadAllText($viewerConfig) | ConvertFrom-Json -AsHashtable).plugins
+                $enabled = $plugins.'codex-loop-viewer'.enabled
+                if ($enabled -is [bool] -and $enabled) {
+                    $bootStatus.viewer_pill = '[Codex Loop](sidecar://codex-loop-viewer/viewer/)'
+                }
+            }
+        } catch {
+            # Optional local viewer configuration must not prevent dispatch.
+        }
+    }
     Write-FileAtomic $statusFile ($bootStatus | ConvertTo-Json -Compress)
     if ($usingDefaultRunDir) {
         [System.IO.File]::WriteAllText((Join-Path $RunDir $defaultDirMarker), (Get-Date).ToString('o'), $utf8NoBom)
@@ -428,6 +442,7 @@ try {
 if ($ReportStartup) {
     $startup = [ordered]@{ runner_pid = $PID; status_file = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($statusFile) }
     [Console]::Error.WriteLine("CODEX_STARTUP " + ($startup | ConvertTo-Json -Compress))
+    if ($bootStatus.viewer_pill) { [Console]::Error.WriteLine("CODEX_VIEWER_PILL=$($bootStatus.viewer_pill)") }
 }
 
 function Resolve-CodexLaunch {
@@ -587,6 +602,10 @@ function Find-PreviousSessionStatus([string]$Dir, [string]$Id) {
 }
 
 function Save-Status($Obj) {
+    if ($Obj.error_kind) {
+        $actions = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'lib/error-actions.json') | ConvertFrom-Json -AsHashtable
+        $Obj.suggested_action = $actions[$Obj.error_kind]
+    }
     # A resume can find the old rollout even when another writer prevents this attempt from starting.
     if ($Obj.native_session -and -not $Obj.desktop_url -and ($threadStarted -or $Obj.state -ne 'running')) {
         $Obj.desktop_url = "codex://threads/$($Obj.session_id)"
@@ -886,6 +905,7 @@ $status = [ordered]@{
     handoff_raw_preview  = $null
 }
 
+if ($bootStatus.viewer_pill) { $status.viewer_pill = $bootStatus.viewer_pill }
 $threadStarted = $false
 $rolloutFile = $null
 $initialNativeSession = $null
@@ -1134,6 +1154,7 @@ try {
             baseline_cached_file    = $status.baseline_cached_file
             started_at              = $status.started_at
             report_startup          = [bool]$ReportStartup
+            viewer_pill             = $bootStatus.viewer_pill
         }
         Write-FileAtomic $runnerConfigFile ($runnerCfg | ConvertTo-Json -Depth 10)
         Save-Status $status | Out-Null

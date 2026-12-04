@@ -1,6 +1,6 @@
 # Jira 操作参考
 
-下列命令均接在 `node scripts/jira.mjs` 之后。`命令 --help` 显示该命令的完整参数。正常结果在 stdout，失败为 stderr JSON 和退出码 1，批量部分成功为 stdout JSON 和退出码 2。
+下列命令均接在 `node scripts/jira.mjs` 之后。正常结果在 stdout，失败为 stderr JSON 和退出码 1，部分成功为 stdout JSON 和退出码 2。
 
 ## 连接
 

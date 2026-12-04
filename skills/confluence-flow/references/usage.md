@@ -1,6 +1,6 @@
 # Confluence 操作参考
 
-下列命令均接在 `node scripts/confluence.mjs` 之后。`命令 --help` 显示完整参数。结果在 stdout，失败为 stderr JSON 和退出码 1，部分完成为 stdout JSON 和退出码 2。
+下列命令均接在 `node scripts/confluence.mjs` 之后。结果在 stdout，失败为 stderr JSON 和退出码 1，部分完成为 stdout JSON 和退出码 2。
 
 ## 连接
 

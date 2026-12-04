@@ -1,6 +1,6 @@
 ---
 name: frontend-web-platform-guidance
-description: 实现、修复或评审前端 CSS 布局与溢出、滚动和弹层、键盘焦点与可访问性、DOM 渲染及交互性能时使用，例如页面被撑开或出现横向滚动条、滚动区或 sticky 失效、弹窗或下拉被遮挡裁剪、Tab 焦点错乱、输入法回车误提交、点击或长列表卡顿，以及选用 dialog、Popover、容器查询等新 CSS/DOM 能力前核对目标浏览器支持；结合当前项目组件和浏览器目标选择 Web 平台能力。仅做列表或表单字段配置、接口与权限接线、路由或构建工具调整、JS 语法降级或 polyfill，以及 Canvas/WebGL 场景帧率问题时不触发。
+description: 前端布局、滚动、弹层、焦点、DOM 性能及浏览器兼容选型。排除纯表单配置、接口接线和 PDA 语法降级。
 license: CC-BY-4.0
 ---
 

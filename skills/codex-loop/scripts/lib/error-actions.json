@@ -1,0 +1,20 @@
+{
+  "slots_full": "Wait for an active slot to finish, then dispatch the pending task.",
+  "invalid_config": "Run config-codex-loop.ps1 -Action doctor and correct the reported local configuration.",
+  "invalid_max_concurrency": "Omit -MaxConcurrency or set it within the configured concurrency limit.",
+  "duplicate_run_dir": "Inspect the active run. Give an independent task its own -RunDir.",
+  "active_writer": "For a desktop takeover, return the existing thread link. Otherwise hand off progress to a new session using the same baseline after the active run exits.",
+  "capacity": "Wait 1–2 minutes, then retry with the same model and session if confirmed.",
+  "invalid_session": "Check the session ID against the original run and resume the confirmed session.",
+  "invalid_arguments": "Check errors and correct the arguments. Use -Mode readonly for plan and review.",
+  "unknown_resume_mode": "Resume with the previously authorized -Mode explicitly.",
+  "invalid_handoff": "Read errors and resume the confirmed session to correct its handoff.",
+  "missing_worktree": "Restore the bound worktree or specify the intended -WorktreePath explicitly.",
+  "worktree_binding_mismatch": "Resume in the original checkout or explicitly confirm the intended -WorktreePath.",
+  "worktree_in_use": "Wait for the writer to exit or dispatch to a separate worktree.",
+  "worktree_busy": "Wait for the worktree operation to finish before retrying.",
+  "duplicate_attempt_id": "Inspect the existing attempt before dispatching another run.",
+  "job_object_failed": "Check the Windows Job Object error before relaunching the runner.",
+  "slots_error": "Check the slot registry error before dispatching again.",
+  "runner_error": "Inspect errors and stderr_preview before relaunching the runner."
+}

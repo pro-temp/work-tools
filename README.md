@@ -6,9 +6,8 @@
 
 ```text
 work-tools/
-├── skills/                             # 自建跨 Agent Skills（9 个）
-│   ├── bun-effect-drizzle-conventions/ # Bun / Effect / Drizzle 编码约定（从全局指令拆出）
-│   ├── business-frontend-ai-navigation/# 业务前端仓库 AI 导航改造
+├── skills/                             # 自建跨 Agent Skills（8 个）
+│   ├── business-frontend-ai-navigation/ # 业务前端仓库 AI 导航改造
 │   ├── codex-loop/                     # Antigravity + Codex 双向协作闭环
 │   ├── confluence-flow/                # Confluence 知识库读写与维护 CLI
 │   ├── frontend-web-platform-guidance/ # 前端 Web 平台布局/弹层/性能/兼容指导（中文适配版）
@@ -16,7 +15,7 @@ work-tools/
 │   ├── instruction-audit/              # AGENTS.md / CLAUDE.md / SKILL.md 指令审计与精简
 │   ├── jira-flow/                      # Jira 工单查询/创建/流转 CLI
 │   └── usage-query/                    # 自然语言查询本地 ccusage Token 用量
-├── agy-plugins/                        # 自建 Antigravity（AGY）插件（4 个启用，1 个已废弃）
+├── agy-plugins/                        # 自建 Antigravity（AGY）插件（4 个受管理挂载，1 个已废弃）
 │   ├── codex-loop-viewer/              # 右侧栏 Sidecar：实时原样查看 codex-loop 交互
 │   ├── context-lens/                   # 上下文占用环形图与本地 Markdown 会话交接
 │   ├── conversation-storage/           # 设备存储侧栏，查看占用并归档、恢复或删除会话
@@ -26,6 +25,8 @@ work-tools/
 │   ├── agents/                         # 跨 Agent 全局工程规则（AGENTS.md + ATTRIBUTION.md）
 │   └── antigravity/                    # Antigravity 工作进度汇报规则（AGENTS.md）
 └── scripts/
+    ├── lint-agent-docs.mjs             # 离线检查技能描述、常驻规则、文档链接与回执契约
+    ├── test-all.mjs                    # 自动发现全仓测试并执行文档检查
     └── install.ps1                     # Windows 一键创建/校验符号链接（原文件自动备份）
 ```
 
@@ -40,6 +41,9 @@ pwsh -File .\scripts\install.ps1
 
 # 查看所有软链状态
 pwsh -File .\scripts\install.ps1 -Status
+
+# CI 只读检查：所有受管映射为 Linked 时返回 0
+pwsh -File .\scripts\install.ps1 -Check
 ```
 
 - 仅管理本仓库包含的条目；本机已有的公司私有 Skill、官方市场插件与第三方插件不受影响。
@@ -49,11 +53,15 @@ pwsh -File .\scripts\install.ps1 -Status
 
 | 类型 | 仓库路径 | 本机运行目录 |
 | --- | --- | --- |
-| 通用 Skills（8 个） | `skills/<name>` | `~/.agents/skills/<name>` |
+| 通用 Skills（7 个） | `skills/<name>` | `~/.agents/skills/<name>` |
 | `codex-loop` Skill | `skills/codex-loop` | `~/.gemini/config/skills/codex-loop`（`~/.agents/skills/codex-loop` 软链指向此处） |
-| AGY 插件（4 个启用） | `agy-plugins/<name>` | `~/.gemini/config/plugins/<name>`（跳过已废弃的 `shared-agent-skills`） |
+| AGY 插件（4 个受管理挂载） | `agy-plugins/<name>` | `~/.gemini/config/plugins/<name>`（跳过已废弃的 `shared-agent-skills`） |
 | 跨 Agent 全局规则 | `rules/agents/AGENTS.md`（及 `ATTRIBUTION.md`） | `~/.agents/AGENTS.md`（`GEMINI.md` / `.codex/AGENTS.md` 软链至此，Claude `CLAUDE.md` 引用至此） |
 | AGY 进度汇报规则 | `rules/antigravity/AGENTS.md` | `~/.gemini/config/AGENTS.md` |
+
+## 仓库校验
+
+运行 `node scripts/test-all.mjs` 执行全仓测试与文档校验。单独运行 `node scripts/lint-agent-docs.mjs` 可查看每项字节预算。可选参数 `--extra-skill-dir <dir>` 另查本机技能，`--check-host` 从当前检出目录核对受管软链，并检查已启用的 AGY 插件冲突。
 
 ## 隐私与凭据说明
 

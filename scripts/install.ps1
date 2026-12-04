@@ -12,10 +12,12 @@
   pwsh -File .\scripts\install.ps1 -WhatIf
   pwsh -File .\scripts\install.ps1
   pwsh -File .\scripts\install.ps1 -Status
+  pwsh -File .\scripts\install.ps1 -Check
 #>
 [CmdletBinding(SupportsShouldProcess)]
 param(
   [switch]$Status,
+  [switch]$Check,
   [string]$BackupRoot = (Join-Path $env:USERPROFILE '.work-tools-backups')
 )
 
@@ -125,7 +127,7 @@ function Get-LinkState([hashtable]$m) {
     return @{ State = 'Missing'; CurrentTarget = '' }
   }
   $item = Get-Item -LiteralPath $m.Link -Force
-  if ($item.LinkType) {
+  if ($item.LinkType -in @('SymbolicLink', 'Junction')) {
     $rawTarget = if ($item.Target -is [array]) { $item.Target[0] } else { [string]$item.Target }
     $resolvedTarget = if ([System.IO.Path]::IsPathRooted($rawTarget)) {
       $rawTarget
@@ -140,13 +142,15 @@ function Get-LinkState([hashtable]$m) {
   return @{ State = 'RealItem'; CurrentTarget = '' }
 }
 
-if ($Status) {
+if ($Status -or $Check) {
+  $exitCode = 0
   foreach ($m in $mappings) {
     $st = Get-LinkState $m
     $detail = if ($st.CurrentTarget) { " -> $($st.CurrentTarget)" } else { '' }
     Write-Host ("[{0,-9}] {1,-44} {2}{3}" -f $st.State, $m.Label, $m.Link, $detail)
+    if ($Check -and $st.State -ne 'Linked') { $exitCode = 1 }
   }
-  exit 0
+  exit $exitCode
 }
 
 $backupSessionDir = $null

@@ -16,9 +16,8 @@ Antigravity 本地桥接插件，将 `~/.agents/skills/` 中精选的跨工具 S
 
 ### 推荐链接清单
 
-来自本仓库 `skills/`（7 个，不含直接放在 `~/.gemini/config/skills/` 的 `codex-loop` 和按需使用的 `gpt-dragon-image`）：
+来自本仓库 `skills/`（6 个，不含直接放在 `~/.gemini/config/skills/` 的 `codex-loop` 和按需使用的 `gpt-dragon-image`）：
 
-- `bun-effect-drizzle-conventions`
 - `business-frontend-ai-navigation`
 - `confluence-flow`
 - `frontend-web-platform-guidance`
@@ -35,7 +34,6 @@ $pluginSkills = "$env:USERPROFILE\.gemini\config\plugins\shared-agent-skills\ski
 New-Item -ItemType Directory -Force -Path $pluginSkills | Out-Null
 
 $names = @(
-  'bun-effect-drizzle-conventions',
   'business-frontend-ai-navigation',
   'confluence-flow',
   'frontend-web-platform-guidance',

@@ -369,6 +369,7 @@ async function main() {
     active_turn_id: null,
     turn_ids: [],
     desktop_url: null,
+    ...(cfg.viewer_pill && { viewer_pill: cfg.viewer_pill }),
     sidebar_registered: Boolean(cfg.prev_sidebar_registered),
     sidebar_title: cfg.prev_sidebar_title || null,
     sidebar_error: null,
@@ -413,6 +414,10 @@ async function main() {
   let pipeServer = null;
 
   function saveStatus() {
+    if (status.error_kind) {
+      const actions = JSON.parse(readFileSync(new URL('./error-actions.json', import.meta.url), 'utf8'));
+      status.suggested_action = actions[status.error_kind];
+    }
     if (status.session_confirmed && status.session_id && !status.desktop_url) {
       status.desktop_url = `codex://threads/${status.session_id}`;
     }

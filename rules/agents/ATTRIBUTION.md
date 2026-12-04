@@ -4,17 +4,15 @@ This file holds source attribution and license text moved out of [AGENTS.md](./A
 
 ## Maintained Sources
 
-- Global instructions single source: `~/.agents/AGENTS.md`
-  - Codex: `~/.codex/AGENTS.md` (symlink)
-  - Gemini / Antigravity: `~/.gemini/config/GEMINI.md` (symlink)
+- Edit `rules/agents/AGENTS.md` in this repository. `scripts/install.ps1` links `~/.agents/AGENTS.md` to `rules/agents/AGENTS.md` and `~/.agents/ATTRIBUTION.md` to `rules/agents/ATTRIBUTION.md`.
+  - Codex: `~/.codex/AGENTS.md` (symlink -> `~/.agents/AGENTS.md`)
+  - Gemini / Antigravity: `~/.gemini/config/GEMINI.md` (symlink -> `~/.agents/AGENTS.md`)
   - Claude Code: `~/.claude/CLAUDE.md` (`@../.agents/AGENTS.md`)
-- Extracted stack-specific skill: `~/.agents/skills/bun-effect-drizzle-conventions/SKILL.md` (Bun, Effect, Drizzle, and `src/config` self-export conventions)
 
 ## Upstream Sources
 
-- The communication and task completion guidance draws on the writing, initiative, and instruction-following sections of [OpenAI's GPT-6 Astra guide](https://developers.openai.com/api/docs/guides/latest-model?model=gpt-6-astra#prompting-best-practices), consulted on 2026-11-18.
-- The code style rules (and the Bun, Effect, Drizzle, and `src/config` conventions now extracted to `bun-effect-drizzle-conventions`) adapt only General Principles, Destructuring, Imports, Variables, Control Flow, Complex Logic, and Schema Definitions (Drizzle) from [anomalyco/opencode AGENTS.md, commit b79dce4ce30954a437344beaa9fa7fe4b965f28b](https://github.com/anomalyco/opencode/blob/b79dce4ce30954a437344beaa9fa7fe4b965f28b/AGENTS.md#style-guide), retrieved on 2026-10-25. Repository-specific commands, branching, commits, testing, and other sections were not imported.
-- The original frontend-guidelines rules were translated and consolidated into `AGENTS.md`, with cross-cutting defensive rules merged under Defensive code.
+- The deliverable, initiative, and verification guidance in [AGENTS.md](./AGENTS.md) draws on [OpenAI's GPT-6 Astra guide](https://developers.openai.com/api/docs/guides/latest-model?model=gpt-6-astra#prompting-best-practices), consulted on 2026-11-18.
+- Earlier revisions of `AGENTS.md` also included TypeScript code-style rules adapted from [anomalyco/opencode AGENTS.md, commit b79dce4ce30954a437344beaa9fa7fe4b965f28b](https://github.com/anomalyco/opencode/blob/b79dce4ce30954a437344beaa9fa7fe4b965f28b/AGENTS.md#style-guide) and frontend defensive guidelines; those prose sections were pruned after blinded ablation testing in favor of project-level lints and tests. The upstream MIT license notice is retained below for historical attribution.
 
 ## Upstream MIT License
 

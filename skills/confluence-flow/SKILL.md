@@ -9,7 +9,7 @@ description: "读取、检索和维护 Confluence 知识库页面。用于页面
 
 ## 查询
 
-直接执行 `search`、`read`、`scan`、`children`、`attachments` 或 `download` 并整理真实结果。先用默认 Wiki 表示，找结构用 `read --format outline`，找关键字用 `--grep`。分页沿用原参数及返回的位置，核对版本。多页扫描标出读取失败的页面。需要无损查看宏、布局或合并单元格时，读取 `--format storage`。
+直接执行查询并整理真实结果。默认读取 Wiki，定位章节时查看 outline，分页沿用原参数及返回的位置，核对版本。多页扫描标出读取失败的页面。需要无损查看宏、布局或合并单元格时，读取 `--format storage`。
 
 ## 发布与修改
 
@@ -17,7 +17,7 @@ description: "读取、检索和维护 Confluence 知识库页面。用于页面
 
 ## 移入回收站
 
-每次都先运行 `delete --page ID` 预览，保留根页时加 `--keep-root`。向用户展示根页精确标题、受影响页面数和完整子页清单（包括 ID、层级与版本），说明根页是否保留。**等用户明确确认这次预览后**，原样带上范围、`--apply --confirm-title` 的精确标题，以及 `--expected-tree` 的 `treeHash`。树或版本改变时，重新展示并确认。部分完成时根据 `trashed` 和 `stoppedAt` 核对剩余页面。恢复使用 `restore --page ID` 预览，按需指定父页。
+每次都先运行 `delete --page ID` 预览，保留根页时加 `--keep-root`。向用户展示根页精确标题、受影响页面数和完整子页清单（包括 ID、层级与版本），说明根页是否保留。**等用户明确确认这次预览后**，原样带上范围、`--apply --confirm-title` 的精确标题，以及 `--expected-tree` 的 `treeHash`。树或版本改变时，重新展示并确认。部分完成时核对已删除的 `trashed`、失败页 `stoppedAt` 和尚未尝试的 `remaining`。恢复使用 `restore --page ID` 预览，按需指定父页。
 
 ## 首次连接
 
