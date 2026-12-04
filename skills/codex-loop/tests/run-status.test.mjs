@@ -22,8 +22,13 @@ test('wrapper and both engines publish recovery actions and respect the local vi
     else if (process.argv.includes('app-server')) {
       const lines = require('node:readline').createInterface({ input: process.stdin });
       lines.on('line', line => {
-        const {id} = JSON.parse(line);
-        console.log(JSON.stringify({jsonrpc:'2.0', id, error:{code:-1, message:'at capacity'}}));
+        const {id, method} = JSON.parse(line);
+        if (!id) return;
+        if (method === 'initialize') {
+          console.log(JSON.stringify({jsonrpc:'2.0', id, result:{}}));
+          return;
+        }
+        console.log(JSON.stringify({jsonrpc:'2.0', id, error:{code:-1, message:process.env.MOCK_RPC_ERROR || 'at capacity'}}));
       });
     } else {
       require('node:fs').writeFileSync(process.argv[process.argv.indexOf('-o') + 1], '{}');
@@ -48,6 +53,7 @@ test('wrapper and both engines publish recovery actions and respect the local vi
     assert.equal(result.viewer_pill, saved.viewer_pill);
     assert.deepEqual(r.stderr.split(/\r?\n/).filter(s => s.startsWith('CODEX_VIEWER_PILL=')),
       expectedPill ? ['CODEX_VIEWER_PILL=' + pill] : []);
+    return result.suggested_action;
   };
   const config = join(root, '.gemini/config/config.json');
   mkdirSync(dirname(config), { recursive: true });
@@ -74,8 +80,15 @@ test('wrapper and both engines publish recovery actions and respect the local vi
   try {
     run('duplicate_run_dir', []);
     run('slots_full', [], false, join(root, 'other'));
-    run('active_writer', ['-Mode', 'readonly', '-SessionId', id], false, join(root, 'other'));
+    const action = run('active_writer', ['-Mode', 'readonly', '-SessionId', id], false, join(root, 'other'));
+    assert.match(action, /active local codex-loop worker/i);
+    assert.match(action, /wait for it to exit/i);
   } finally { await releaseSlot('owner', slots); }
   run('capacity', ['-ReportStartup'], true);
+  env.MOCK_RPC_ERROR = 'Thread already has an active writer';
+  const action = run('active_writer', ['-Mode', 'readonly', '-SessionId', id]);
+  assert.match(action, /return the existing thread link and stop automated rework/i);
+  assert.match(action, /immediately start a new session.*same baseline/i);
+  assert.doesNotMatch(action, /wait|exit/i);
   run('invalid_handoff', ['-ReportStartup', '-Engine', 'exec'], true);
 });

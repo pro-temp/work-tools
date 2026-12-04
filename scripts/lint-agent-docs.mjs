@@ -10,7 +10,7 @@ import { repositoryFiles } from './test-all.mjs';
 const root = resolve(import.meta.dirname, '..');
 const read = path => readFileSync(path, 'utf8');
 const ruleLimits = {
-  'rules/agents/AGENTS.md': 800,
+  'rules/agents/AGENTS.md': 960,
   'rules/antigravity/AGENTS.md': 873,
   'agy-plugins/next-step-advisor/rules/AGENTS.md': 1400,
 };

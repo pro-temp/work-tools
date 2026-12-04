@@ -413,10 +413,10 @@ async function main() {
   let child = null;
   let pipeServer = null;
 
-  function saveStatus() {
+  function saveStatus(actionKey = status.error_kind) {
     if (status.error_kind) {
       const actions = JSON.parse(readFileSync(new URL('./error-actions.json', import.meta.url), 'utf8'));
-      status.suggested_action = actions[status.error_kind];
+      status.suggested_action = actions[actionKey];
     }
     if (status.session_confirmed && status.session_id && !status.desktop_url) {
       status.desktop_url = `codex://threads/${status.session_id}`;
@@ -430,6 +430,7 @@ async function main() {
   }
 
   function recordControlEvent(ev) {
+    lastActivity = Date.now();
     const rec = { ts: new Date().toISOString(), ...ev };
     appendJsonLine(controlLogFile, rec);
     const existingIdx = rec.client_message_id
@@ -484,7 +485,7 @@ async function main() {
       status.errors = [slotRes.message || 'Failed to acquire concurrency slot.'];
       if (slotRes.active_slots) status.active_slots = slotRes.active_slots;
       status.finished_at = new Date().toISOString();
-      saveStatus();
+      saveStatus(status.error_kind === 'active_writer' ? 'active_writer_local' : status.error_kind);
       process.stdout.write(`${JSON.stringify(status, null, 2)}\n`);
       process.exit(1);
     }
@@ -512,6 +513,12 @@ async function main() {
   let currentTurnStatus = 'idle'; // idle | starting | inProgress | completed | interrupted | failed
   let targetTurnResolve = null;
   let targetTurnPromise = null;
+  let lastActivity = Date.now();
+  let idleTimer;
+  let idleMonitorTurnId = null;
+  let remoteBusyActivity = null;
+  const idleMs = Number(process.env.CODEX_LOOP_FINAL_ANSWER_IDLE_MS || 30_000);
+  const stallMs = Number(process.env.CODEX_LOOP_FINAL_ANSWER_STALL_MS || 60_000);
 
   // Single turn-scoped interrupt decision (prevents stop + stale follow-up race and late RPC clobbering).
   let interruptSeq = 0;
@@ -535,12 +542,108 @@ async function main() {
     });
   }
 
+  function stopIdleMonitor() {
+    clearTimeout(idleTimer);
+    idleTimer = undefined;
+    idleMonitorTurnId = null;
+    remoteBusyActivity = null;
+    // During the turn wait, thread/read is used only by the idle probe.
+    for (const [id, request] of pendingRpc) {
+      if (request.method === 'thread/read') {
+        pendingRpc.delete(id);
+        request.reject(new Error('Turn wait ended during idle probe.'));
+      }
+    }
+  }
+
   function resolveTurnWaiter(result) {
+    stopIdleMonitor();
     if (targetTurnResolve) {
       const fn = targetTurnResolve;
       targetTurnResolve = null;
       fn(result);
     }
+  }
+
+  function validateRawCandidate(text) {
+    try {
+      const parsed = JSON.parse(text);
+      return { parsed, validation: validateHandoff(parsed, schemaObj, cfg.task_kind), parseError: null };
+    } catch (err) {
+      return { parsed: null, validation: null, parseError: err.message };
+    }
+  }
+
+  function validatedIdleItems(turnId) {
+    if (steerInFlight.size || interruptDecision || pendingStartupStop ||
+        status.control_events.some(e => e.turn_id === turnId && e.state === 'accepted')) return null;
+    const completed = turnItemsByTurnId.get(turnId);
+    let boundary = 0;
+    for (let i = completed.length - 1; i >= 0; i--) {
+      if (completed[i]?.type === 'userMessage' && completed[i].clientId && steerClientIds.has(completed[i].clientId)) {
+        boundary = i + 1;
+        break;
+      }
+    }
+    const items = completed.slice(boundary);
+    for (const entry of liveItems.values()) {
+      const { projected } = entry;
+      if (projected.turn_id !== turnId) continue;
+      if (projected.type === 'command_execution' || projected.type === 'mcp_tool_call' || projected.type === 'file_change') return null;
+      if (projected.type === 'agent_message' && !entry.beforeSteer) items.push({ ...projected, type: 'agentMessage' });
+    }
+    const candidate = pickFinalAssistantCandidate(items);
+    if (candidate?.confident && validateRawCandidate(candidate.text).validation?.valid) return items;
+    return null;
+  }
+
+  const isRemoteToolBusy = (turn) => Boolean(
+    turn?.items?.some(item => ['commandExecution', 'mcpToolCall', 'fileChange'].includes(item.type) && item.status === 'inProgress')
+  );
+
+  function monitorIdleTurn(turnId) {
+    const waiting = () => targetTurnResolve && currentTurnId === turnId && currentTurnStatus === 'inProgress';
+    if (!turnId || !waiting()) return;
+    if (idleMonitorTurnId === turnId && idleTimer) return;
+    clearTimeout(idleTimer);
+    idleMonitorTurnId = turnId;
+    async function probe() {
+      idleTimer = undefined;
+      if (!waiting()) return;
+      const silence = Date.now() - lastActivity;
+      if (silence < idleMs || !validatedIdleItems(turnId)) {
+        idleTimer = setTimeout(probe, silence < idleMs ? idleMs - silence : idleMs);
+        return;
+      }
+      const activityAtRead = lastActivity;
+      let remote;
+      let timedOut = false;
+      try {
+        const result = await rpcRequest('thread/read', { threadId: status.session_id, includeTurns: true }, 10_000);
+        remote = result.thread.turns.find(turn => turn.id === turnId);
+      } catch (err) {
+        timedOut = err.code === 'ETIMEDOUT';
+        if (waiting()) appendJsonLine(cfg.events_file, { type: 'turn.idle_probe_failed', turn_id: turnId, message: err.message });
+      }
+      if (!waiting()) return;
+      if (remote) {
+        remoteBusyActivity = isRemoteToolBusy(remote) ? activityAtRead : null;
+      }
+      const items = lastActivity === activityAtRead && validatedIdleItems(turnId);
+      const elapsed = Date.now() - lastActivity;
+      if (items && ['completed', 'interrupted', 'failed'].includes(remote?.status)) {
+        const remoteAnswer = pickFinalAssistantCandidate(remote.items);
+        finishTurn({ ...remote, items: remoteAnswer?.confident ? remote.items : items });
+        return;
+      }
+      if (items && elapsed >= stallMs && (timedOut || remote?.status === 'inProgress') &&
+          !isRemoteToolBusy(remote) && remoteBusyActivity !== activityAtRead) {
+        finishTurn({ id: turnId, status: 'completed', items }, elapsed);
+        return;
+      }
+      idleTimer = setTimeout(probe, elapsed < stallMs ? Math.min(idleMs, stallMs - elapsed) : idleMs);
+    }
+    idleTimer = setTimeout(probe, idleMs);
   }
 
   function flushLiveItem(itemId) {
@@ -556,7 +659,7 @@ async function main() {
     }
   }
 
-  function scheduleDeltaFlush(itemId, fallbackType, deltaField, deltaText) {
+  function scheduleDeltaFlush(itemId, fallbackType, deltaField, deltaText, turnId) {
     let entry = liveItems.get(itemId);
     if (!entry) {
       const base = fallbackType === 'command_execution'
@@ -564,7 +667,7 @@ async function main() {
         : fallbackType === 'reasoning'
           ? { id: itemId, type: 'reasoning', status: 'in_progress', text: '' }
           : { id: itemId, type: 'agent_message', status: 'in_progress', text: '' };
-      if (currentTurnId) base.turn_id = currentTurnId;
+      if (turnId) base.turn_id = turnId;
       entry = { projected: base, timer: null, dirty: false };
       liveItems.set(itemId, entry);
     }
@@ -587,7 +690,9 @@ async function main() {
     return new Promise((resolveReq, rejectReq) => {
       const timer = setTimeout(() => {
         pendingRpc.delete(id);
-        rejectReq(new Error(`RPC timeout (${timeoutMs}ms) on ${method}`));
+        const err = new Error(`RPC timeout (${timeoutMs}ms) on ${method}`);
+        err.code = 'ETIMEDOUT';
+        rejectReq(err);
       }, timeoutMs);
       pendingRpc.set(id, {
         method,
@@ -605,6 +710,7 @@ async function main() {
   }
 
   function dispatchSteerToActiveTurn(message, cid) {
+    lastActivity = Date.now();
     const expectedTurnId = currentTurnId;
     const promise = (async () => {
       try {
@@ -958,6 +1064,7 @@ async function main() {
 
   function handleNotification(method, params) {
     if (!params || typeof params !== 'object') return;
+    if (!params.turnId || params.turnId === currentTurnId) lastActivity = Date.now();
 
     if (method === 'turn/started') {
       const tid = params.turn?.id || null;
@@ -971,6 +1078,7 @@ async function main() {
         saveStatus();
         updateSlot(attemptId, { active_turn_id: tid }).catch(() => {});
         drainPendingStartupControls();
+        monitorIdleTurn(tid);
       }
       return;
     }
@@ -988,21 +1096,21 @@ async function main() {
 
     if (method === 'item/commandExecution/outputDelta') {
       if (params.itemId && typeof params.delta === 'string') {
-        scheduleDeltaFlush(params.itemId, 'command_execution', 'aggregated_output', params.delta);
+        scheduleDeltaFlush(params.itemId, 'command_execution', 'aggregated_output', params.delta, params.turnId || currentTurnId);
       }
       return;
     }
 
     if (method === 'item/agentMessage/delta') {
       if (params.itemId && typeof params.delta === 'string') {
-        scheduleDeltaFlush(params.itemId, 'agent_message', 'text', params.delta);
+        scheduleDeltaFlush(params.itemId, 'agent_message', 'text', params.delta, params.turnId || currentTurnId);
       }
       return;
     }
 
     if (method === 'item/reasoning/summaryTextDelta') {
       if (params.itemId && typeof params.delta === 'string') {
-        scheduleDeltaFlush(params.itemId, 'reasoning', 'text', params.delta);
+        scheduleDeltaFlush(params.itemId, 'reasoning', 'text', params.delta, params.turnId || currentTurnId);
       }
       return;
     }
@@ -1019,6 +1127,9 @@ async function main() {
         if (entry?.receipt) {
           entry.receipt.state = 'applied_in_turn';
           if (item.id) entry.receipt.item_id = item.id;
+        }
+        for (const entry of liveItems.values()) {
+          if (entry.projected.turn_id === tid && entry.projected.type === 'agent_message') entry.beforeSteer = true;
         }
         recordControlEvent({
           action: 'steer',
@@ -1056,26 +1167,35 @@ async function main() {
     }
 
     if (method === 'turn/completed') {
-      for (const id of [...liveItems.keys()]) flushLiveItem(id);
-      const turn = params.turn || {};
-      const tid = turn.id || currentTurnId;
-      if (Array.isArray(turn.items) && turn.items.length > 0 && tid) {
-        turnItemsByTurnId.set(tid, turn.items);
+      if (targetTurnResolve && (!currentTurnId || !params.turn?.id || params.turn.id === currentTurnId)) {
+        finishTurn(params.turn || {});
       }
-      const st = turn.status || 'completed';
-      currentTurnStatus = st;
-      if (st === 'completed') {
-        appendJsonLine(cfg.events_file, { type: 'turn.completed', turn_id: tid, usage: status.usage });
-      } else if (st === 'interrupted') {
-        recordControlEvent({ action: 'interrupt', state: 'interrupted', turn_id: tid });
-        appendJsonLine(cfg.events_file, { type: 'turn.interrupted', turn_id: tid });
-      } else if (st === 'failed') {
-        const errMsg = turn.error?.message || 'Turn failed.';
-        status.errors.push(errMsg);
-        appendJsonLine(cfg.events_file, { type: 'turn.failed', turn_id: tid, error: { message: errMsg } });
-      }
-      resolveTurnWaiter({ turnId: tid, status: st, error: turn.error || null, items: turn.items || [] });
     }
+  }
+
+  function finishTurn(turn, recoveredAfterMs) {
+    for (const id of liveItems.keys()) flushLiveItem(id);
+    liveItems.clear();
+    const tid = turn.id || currentTurnId;
+    if (Array.isArray(turn.items) && turn.items.length > 0 && tid) {
+      turnItemsByTurnId.set(tid, turn.items);
+    }
+    const st = turn.status || 'completed';
+    currentTurnStatus = st;
+    if (recoveredAfterMs !== undefined) {
+      appendJsonLine(cfg.events_file, { type: 'turn.recovered_after_idle', turn_id: tid, idle_ms: recoveredAfterMs });
+    }
+    if (st === 'completed') {
+      appendJsonLine(cfg.events_file, { type: 'turn.completed', turn_id: tid, usage: status.usage });
+    } else if (st === 'interrupted') {
+      recordControlEvent({ action: 'interrupt', state: 'interrupted', turn_id: tid });
+      appendJsonLine(cfg.events_file, { type: 'turn.interrupted', turn_id: tid });
+    } else if (st === 'failed') {
+      const errMsg = turn.error?.message || 'Turn failed.';
+      status.errors.push(errMsg);
+      appendJsonLine(cfg.events_file, { type: 'turn.failed', turn_id: tid, error: { message: errMsg } });
+    }
+    resolveTurnWaiter({ turnId: tid, status: st, error: turn.error || null, items: turn.items || [] });
   }
 
   async function registerSidebarInBand(threadId, existingName, existingSection) {
@@ -1249,6 +1369,7 @@ async function main() {
       }
 
       if (msg.id !== undefined && msg.method) {
+        lastActivity = Date.now();
         const reply = buildServerRequestReply(msg.method);
         if (reply.error) {
           sendRawRpc({ jsonrpc: '2.0', id: msg.id, error: reply.error });
@@ -1394,6 +1515,7 @@ async function main() {
       }
 
       nextPrompt = null;
+      monitorIdleTurn(currentTurnId);
       finalTurnOutcome = await targetTurnPromise;
 
       const dec = interruptDecision;
@@ -1425,16 +1547,6 @@ async function main() {
       const targetTid = finalTurnOutcome.turnId;
       const localItems = turnItemsByTurnId.get(targetTid) || finalTurnOutcome.items || [];
       let candidate = pickFinalAssistantCandidate(localItems);
-
-      const validateRawCandidate = (text) => {
-        try {
-          const parsed = JSON.parse(text);
-          const v = validateHandoff(parsed, schemaObj, cfg.task_kind);
-          return { parsed, validation: v, parseError: null };
-        } catch (err) {
-          return { parsed: null, validation: null, parseError: err.message };
-        }
-      };
 
       let localEval = candidate ? validateRawCandidate(candidate.text) : null;
       const needThreadReadFallback = !candidate || !candidate.confident || !localEval?.validation?.valid;
@@ -1511,6 +1623,7 @@ async function main() {
     if (err?.error_kind && !status.error_kind) status.error_kind = err.error_kind;
     status.errors.push(err?.message || String(err));
   } finally {
+    stopIdleMonitor();
     for (const id of [...liveItems.keys()]) {
       const entry = liveItems.get(id);
       if (entry?.timer) clearTimeout(entry.timer);

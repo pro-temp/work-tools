@@ -82,12 +82,12 @@ async function query({ command, args, agent }) {
   let result = await run(command, args)
   if (process.platform === 'win32' && result.code && (await run('where.exe', [command])).code)
     throw new Error('未安装 ccusage，请运行 npm install -g ccusage')
-  if (agent === 'grok') {
+  let retryLatest = /\bunknown command\b/i.test(result.stderr + '\n' + result.stdout)
+  if (agent === 'grok' && !retryLatest) {
     const match = (await run(command, ['--version'])).stdout.match(/\b(\d+)\.(\d+)\.(\d+)\b/)
-    const old = match && (+match[1] < 20 || (+match[1] === 20 && +match[2] === 0 && +match[3] < 20))
-    if (old || /unknown command/i.test(result.stderr + result.stdout))
-      result = await run('npx', ['--yes', 'ccusage@latest', ...args])
+    retryLatest = match && (+match[1] < 20 || (+match[1] === 20 && +match[2] === 0 && +match[3] < 20))
   }
+  if (retryLatest) result = await run('npx', ['--yes', 'ccusage@latest', ...args])
   if (result.code !== 0) throw new Error(result.stderr.trim() || result.stdout.trim() || `ccusage exited ${result.code}`)
   return result.stdout
 }
@@ -114,20 +114,32 @@ async function main() {
     return
   }
   const reports = []
-  for (const cmd of commands) reports.push({ agent: cmd.agent, report: JSON.parse(await query(cmd)) })
+  const failures = []
+  for (const cmd of commands) {
+    try {
+      reports.push({ agent: cmd.agent, report: JSON.parse(await query(cmd)) })
+    } catch (error) {
+      failures.push({ agent: cmd.agent, error: error.message })
+    }
+  }
+  if (failures.length) process.exitCode = 1
   const totals = {}
-  for (const column of Object.keys(reports[0].report.totals)) {
+  for (const column of reports.length ? Object.keys(reports[0].report.totals) : []) {
     if (reports.every(({ report }) => Number.isFinite(report.totals[column])))
       totals[column] = reports.reduce((sum, { report }) => sum + report.totals[column], 0)
   }
-  if (values.json) console.log(JSON.stringify({ reports, totals }))
+  const coveredAgents = reports.map(({ agent }) => agent)
+  if (values.json) console.log(JSON.stringify(failures.length ? { reports, totals, covered_agents: coveredAgents, failures } : { reports, totals }))
   else {
     for (const { agent, report } of reports) {
       console.log(agent)
       console.table(report.daily)
     }
-    console.log('合计')
-    console.table([totals])
+    for (const { agent, error } of failures) console.error(`查询失败 ${agent} — ${error}`)
+    if (reports.length) {
+      console.log(failures.length ? `合计（仅含 ${coveredAgents.join(', ')}）` : '合计')
+      console.table([totals])
+    }
   }
 }
 

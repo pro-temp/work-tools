@@ -19,4 +19,4 @@ For each finding, cite the clause, identify the decision it changes in a reachab
 - For formulaic writing, connect the repeated phrase or structure to the instruction that elicits it.
 - Before merging rules, identify the business fact, permission boundary, compatibility constraint, or release condition each protects.
 
-Revise the source responsible for the behavior. Check the affected routes and references, then replay the triggering scenario against the revised wording. Report token savings only when measured.
+Review requests end with findings. When edits are authorized, revise the responsible source within scope; report findings only for out-of-scope shared sources. Check the affected routes and references, then replay the triggering scenario against the revised wording. Report token savings only when measured.

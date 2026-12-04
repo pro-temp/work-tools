@@ -61,12 +61,20 @@ test('CLI 逐个执行，仅汇总共同数值列，Grok 旧版或未知命令�
   const missing = cli('--range', 'today')
   assert.equal(missing.status, 1)
   assert.match(missing.stderr, /npm install -g ccusage/)
+  const unavailable = cli('--agent', 'kimi,codex', '--json')
+  assert.equal(unavailable.status, 1)
+  const empty = JSON.parse(unavailable.stdout)
+  assert.deepEqual(empty.reports, [])
+  assert.deepEqual(empty.totals, {})
+  assert.deepEqual(empty.covered_agents, [])
+  assert.deepEqual(empty.failures.map(f => f.agent), ['kimi', 'codex'])
+  assert.ok(empty.failures.every(f => f.error.includes('ccusage')))
   for (const name of ['ccusage', 'npx']) {
     const file = join(dir, name + '.cjs')
     writeFileSync(file, `const args = process.argv.slice(2);
       require('node:fs').appendFileSync(process.env.CALLS, JSON.stringify(['${name}', ...args])+'\\n');
       if (args[0] === '--version') console.log(process.env.VERSION || 'ccusage 20.1.2');
-      else if ('${name}' === 'ccusage' && args[0] === 'grok' && process.env.FAILURE) {
+      else if ('${name}' === 'ccusage' && args[0] === (process.env.FAIL_AGENT || 'grok') && process.env.FAILURE) {
         console.error(process.env.FAILURE); process.exitCode = 1;
       } else console.log(JSON.stringify({daily: [], totals: args.includes('kimi')
           ? {totalTokens:2, inputTokens:0, cacheTokens:5} : {totalTokens:3, inputTokens:2}}));`)
@@ -75,7 +83,7 @@ test('CLI 逐个执行，仅汇总共同数值列，Grok 旧版或未知命令�
   }
   const flags = ['--since', '2024-04-01', '--until', '2024-04-02', '--json']
   const result = cli('--agent', 'kimi', '--agent', 'codex', ...flags)
-  assert.equal(result.status, 0, result.stderr)
+  assert.equal(result.status, 0, result.stderr || result.stdout)
   const { reports, totals } = JSON.parse(result.stdout)
   assert.deepEqual(reports.map(r => r.agent), ['kimi', 'codex'])
   assert.deepEqual(totals, { totalTokens: 5, inputTokens: 2 })
@@ -93,5 +101,25 @@ test('CLI 逐个执行，仅汇总共同数值列，Grok 旧版或未知命令�
   const failed = cli('--agent', 'grok', ...flags)
   assert.equal(failed.status, 1)
   assert.match(failed.stderr, /permission denied/)
+  env.FAIL_AGENT = 'codex'
+  env.FAILURE = 'UNKNOWN COMMAND codex'
+  writeFileSync(calls, '')
+  const upgraded = cli('--agent', 'codex', ...flags)
+  assert.equal(upgraded.status, 0, upgraded.stderr)
+  const [original, retry] = readFileSync(calls, 'utf8').trim().split('\n').map(line => JSON.parse(line))
+  assert.deepEqual(retry, ['npx', '--yes', 'ccusage@latest', ...original.slice(1)])
+  env.FAILURE = 'permission denied'
+  const batch = cli('--agent', 'kimi,codex', ...flags)
+  assert.equal(batch.status, 1)
+  const partial = JSON.parse(batch.stdout)
+  assert.deepEqual(partial.reports.map(r => r.agent), ['kimi'])
+  assert.deepEqual(partial.covered_agents, ['kimi'])
+  assert.deepEqual(partial.totals, { totalTokens: 2, inputTokens: 0, cacheTokens: 5 })
+  assert.deepEqual(partial.failures, [{ agent: 'codex', error: 'permission denied' }])
+  const table = cli('--agent', 'kimi,codex')
+  assert.equal(table.status, 1)
+  assert.match(table.stdout, /^kimi\r?\n/)
+  assert.match(table.stdout, /合计（仅含 kimi）/)
+  assert.match(table.stderr, /codex.*permission denied/)
   assert.equal(cli('--range', 'today', ...flags).status, 1)
 })

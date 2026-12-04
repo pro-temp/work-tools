@@ -1,6 +1,6 @@
 ---
 name: frontend-web-platform-guidance
-description: 前端布局、滚动、弹层、焦点、DOM 性能及浏览器兼容选型。排除纯表单配置、接口接线和 PDA 语法降级。
+description: 前端布局、sticky、滚动、弹层遮挡、焦点与键盘/输入法误提交、DOM 性能及兼容。排除纯表单配置、接口接线、JS/PDA 降级与 Canvas/WebGL。
 license: CC-BY-4.0
 ---
 

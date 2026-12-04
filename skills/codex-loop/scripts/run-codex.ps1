@@ -601,10 +601,10 @@ function Find-PreviousSessionStatus([string]$Dir, [string]$Id) {
     return $null
 }
 
-function Save-Status($Obj) {
+function Save-Status($Obj, $ActionKey = $Obj.error_kind) {
     if ($Obj.error_kind) {
         $actions = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'lib/error-actions.json') | ConvertFrom-Json -AsHashtable
-        $Obj.suggested_action = $actions[$Obj.error_kind]
+        $Obj.suggested_action = $actions[$ActionKey]
     }
     # A resume can find the old rollout even when another writer prevents this attempt from starting.
     if ($Obj.native_session -and -not $Obj.desktop_url -and ($threadStarted -or $Obj.state -ne 'running')) {
@@ -625,7 +625,8 @@ function Exit-PreflightFailure([string]$ErrorKind, [string]$Message) {
     $status.error_kind = $ErrorKind
     $status.errors = @($Message)
     $status.finished_at = (Get-Date).ToString('o')
-    $json = Save-Status $status
+    $actionKey = if ($ErrorKind -eq 'active_writer') { 'active_writer_local' } else { $ErrorKind }
+    $json = Save-Status $status $actionKey
     Write-Output $json
     exit 1
 }
