@@ -1,5 +1,5 @@
-import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { git as runGit } from '../scripts/lib/worktree.mjs';
+import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { configAction } from '../scripts/lib/config.mjs';
@@ -33,22 +33,32 @@ export const assessment = { scope: 3, risk: 3, confidence: 'high', inconclusive:
 export const pass = { verdict: 'PASS', summary: 'checked', findings: [] };
 export const change = { verdict: 'CHANGES_REQUESTED', summary: 'fix', findings: [{ severity: 'blocking', issue: 'write regression', evidence: 'caller:2', suggestion: 'restore contract' }] };
 
-export function repo(t) {
-  const root = temporary(t);
-  const workDir = join(root, 'work tree');
-  const runDir = join(root, 'run dir');
-  mkdirSync(workDir);
-  mkdirSync(runDir);
-  const git = (...args) => execFileSync('git', args, { cwd: workDir, encoding: 'utf8', windowsHide: true });
+let seed;
+function seedRepo() {
+  if (seed) return seed;
+  const dir = mkdtempSync(join(tmpdir(), 'loop git seed '));
+  process.once('exit', () => rmSync(dir, { recursive: true, force: true }));
+  const git = (...args) => runGit(args, dir);
   git('init', '-q');
   git('config', 'user.name', 'Test');
   git('config', 'user.email', 'test@invalid.local');
   git('config', 'core.autocrlf', 'false');
   git('config', 'commit.gpgsign', 'false');
-  const write = (file, content) => writeFileSync(join(workDir, file), content);
-  write('tracked', 'start\n');
+  writeFileSync(join(dir, 'tracked'), 'start\n');
   git('add', 'tracked');
   git('commit', '-qm', 'base');
+  seed = dir;
+  return seed;
+}
+
+export function repo(t) {
+  const root = temporary(t);
+  const workDir = join(root, 'work tree');
+  const runDir = join(root, 'run dir');
+  cpSync(seedRepo(), workDir, { recursive: true });
+  mkdirSync(runDir);
+  const git = (...args) => runGit(args, workDir);
+  const write = (file, content) => writeFileSync(join(workDir, file), content);
   const action = (name, input = {}) => gateAction(name, { workDir, runDir, ...input });
   return { root, workDir, runDir, git, write, action };
 }

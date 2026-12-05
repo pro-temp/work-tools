@@ -9,11 +9,12 @@ const diffFlags = ['--no-renames', '--no-ext-diff', '--no-textconv', '--no-color
 const patchFlags = [...diffFlags, '--binary', '--full-index', '--src-prefix=a/', '--dst-prefix=b/'];
 export const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
 
-function currentHead(root) {
+function revParseWithHead(workDir, paths = []) {
   try {
-    return git(['rev-parse', '--verify', '--quiet', 'HEAD'], root).trim();
+    return git(['rev-parse', ...paths, '--verify', '--quiet', 'HEAD'], workDir).split(/\r?\n/);
   } catch (error) {
-    if (error.status === 1) return ''; // Unborn branch.
+    // On an unborn branch Git emits the requested paths and no HEAD line.
+    if (error.status === 1) return error.stdout.split(/\r?\n/);
     throw error;
   }
 }
@@ -23,7 +24,7 @@ export function captureBaseline(workDir, runDir) {
   const paths = suffixes.map((s) => join(runDir, 'baseline.' + s));
   if (paths.every((p) => existsSync(p))) return { preserved: true };
   const raw = (args) => git(['--no-optional-locks', ...args], workDir, { encoding: 'buffer' });
-  const bytes = [currentHead(workDir), raw(['-c', 'core.quotePath=false', 'status', '--porcelain=v1', '-uall']),
+  const bytes = [revParseWithHead(workDir)[0], raw(['-c', 'core.quotePath=false', 'status', '--porcelain=v1', '-uall']),
     raw(['diff', '--cached', ...patchFlags]), raw(['diff', ...patchFlags])];
   paths.forEach((path, i) => writeFileAtomic(path, bytes[i]));
   return { preserved: false };
@@ -63,7 +64,10 @@ function gitlinks(records, root) {
 }
 
 export function computeSnapshot(workDir, runDir, multiWorktree = false, originalHead) {
-  const root = realpathSync(git(['rev-parse', '--show-toplevel'], workDir).trim());
+  const [top, index, realObjects, head] = revParseWithHead(workDir, [
+    '--path-format=absolute', '--show-toplevel', '--git-path', 'index', '--git-path', 'objects',
+  ]);
+  const root = realpathSync(top);
   mkdirSync(runDir, { recursive: true });
   const archive = realpathSync(runDir);
   const runRelative = relative(root, archive).split(sep).join('/');
@@ -71,7 +75,7 @@ export function computeSnapshot(workDir, runDir, multiWorktree = false, original
   const paths = scopedPaths(root, archive);
   const baseline = (suffix) => readOptional(join(runDir, 'baseline.' + suffix));
   const recordedHead = baseline('head.txt');
-  const baseHead = recordedHead === null ? (originalHead ?? currentHead(root)) : recordedHead.toString().trim();
+  const baseHead = recordedHead === null ? (originalHead ?? head) : recordedHead.toString().trim();
   const status = baseline('status.txt');
   const cached = baseline('cached.patch');
   const unstaged = baseline('diff.patch');
@@ -83,7 +87,6 @@ export function computeSnapshot(workDir, runDir, multiWorktree = false, original
   try {
     const objects = join(scratch, 'objects');
     mkdirSync(objects);
-    const [index, realObjects] = git(['rev-parse', '--path-format=absolute', '--git-path', 'index', '--git-path', 'objects'], root).trimEnd().split(/\r?\n/);
     const env = { GIT_INDEX_FILE: join(scratch, 'index'), GIT_OBJECT_DIRECTORY: objects,
       GIT_ALTERNATE_OBJECT_DIRECTORIES: [quoteGitAlternateDir(realObjects), process.env.GIT_ALTERNATE_OBJECT_DIRECTORIES].filter(Boolean).join(delimiter) };
     const run = (args, input) => git(['--no-optional-locks', ...args], root, { env, input, encoding: 'buffer' });
@@ -155,10 +158,10 @@ export function computeSnapshot(workDir, runDir, multiWorktree = false, original
 }
 
 export function workspaceFingerprint(workDir, excluded) {
-  const root = git(['rev-parse', '--show-toplevel'], workDir).trim();
+  const [root, head] = revParseWithHead(workDir, ['--show-toplevel']);
   const run = (args) => git(['--no-optional-locks', ...args], root, { encoding: 'buffer' });
   const paths = ['--', ...scopedPaths(root, excluded)];
-  const digests = [currentHead(root), sha256(run(['status', '--porcelain=v1', '-z', '-uall', '--ignore-submodules=none', ...paths])),
+  const digests = [head, sha256(run(['status', '--porcelain=v1', '-z', '-uall', '--ignore-submodules=none', ...paths])),
     sha256(run(['diff', ...patchFlags, ...paths])), sha256(run(['diff', '--cached', ...patchFlags, ...paths]))];
   const entries = run(['ls-files', '--stage', '-z', ...paths]).toString().split('\0');
   for (const name of gitlinks(entries, root)) digests.push(name, workspaceFingerprint(join(root, name), excluded));

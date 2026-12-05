@@ -13,7 +13,7 @@ import {
   unlinkSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, delimiter, dirname, join, resolve } from 'node:path';
+import { basename, delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
 import {
   acquireWorktreeLease,
   isMainModule,
@@ -42,14 +42,45 @@ function safeSlug(text, fallback = 'item') {
   return cleaned || fallback;
 }
 
+// Only bypass Git for Windows' cmd launcher when it is the first native Git on PATH.
+const gitLaunchers = new Map();
+function windowsGit(path) {
+  if (gitLaunchers.has(path)) return gitLaunchers.get(path);
+  let command = 'git';
+  for (const entry of path.split(delimiter)) {
+    const dir = entry.replace(/^"|"$/g, '');
+    if (!dir) continue;
+    if (!isAbsolute(dir) || existsSync(join(dir, 'git.com'))) break;
+    if (!existsSync(join(dir, 'git.exe'))) continue;
+    const native = join(dir, '..', 'mingw64', 'bin', 'git.exe');
+    if (basename(dir).toLowerCase() === 'cmd' && basename(dirname(dir)).toLowerCase() === 'git' && existsSync(native)) command = native;
+    break;
+  }
+  gitLaunchers.set(path, command);
+  return command;
+}
+
 export function git(args, cwd, opts = {}) {
-  return execFileSync('git', args, {
+  let env = opts.env ? { ...process.env, ...opts.env } : process.env;
+  let command = 'git';
+  if (process.platform === 'win32') {
+    // Node passes the first case-insensitive PATH key in lexical order to Windows.
+    const key = Object.keys(env).filter(k => k.toLowerCase() === 'path').sort()[0];
+    if (key) {
+      command = windowsGit(env[key]);
+      if (command !== 'git') {
+        const bin = dirname(command);
+        env = { ...env, [key]: [bin, join(bin, '../../usr/bin'), env[key]].join(delimiter) };
+      }
+    }
+  }
+  return execFileSync(command, args, {
     cwd,
     encoding: opts.encoding ?? 'utf8',
     windowsHide: true,
     maxBuffer: MAX_GIT_BUFFER,
     input: opts.input,
-    env: opts.env ? { ...process.env, ...opts.env } : process.env,
+    env,
     stdio: ['pipe', 'pipe', 'pipe'],
   });
 }

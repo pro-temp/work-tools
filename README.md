@@ -61,7 +61,7 @@ pwsh -File .\scripts\install.ps1 -Check
 
 ## 仓库校验
 
-运行 `node scripts/test-all.mjs` 执行全仓测试与文档校验。单独运行 `node scripts/lint-agent-docs.mjs` 可查看每项字节预算。可选参数 `--extra-skill-dir <dir>` 另查本机技能，`--check-host` 从当前检出目录核对受管软链，并检查已启用的 AGY 插件冲突。
+运行 `node scripts/test-all.mjs` 自动发现并逐文件串行执行全仓测试，最后校验文档。加 `--quick` 可运行快测与文档校验，并列出省略的集成测试。两种模式均报告分项与总耗时。单独运行 `node scripts/lint-agent-docs.mjs` 可查看每项字节预算。可选参数 `--extra-skill-dir <dir>` 另查本机技能，`--check-host` 从当前检出目录核对受管软链，并检查已启用的 AGY 插件冲突。
 
 ## 隐私与凭据说明
 

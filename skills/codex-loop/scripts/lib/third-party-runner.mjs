@@ -177,6 +177,13 @@ async function execute(command, args, stdin, { env, timeoutSec, cwd, liveLogPath
   }
 }
 
+export function reviewSelection(input, metadata) {
+  return {
+    model: nonblank(input.model) ? input.model.trim() : metadata.model,
+    effort: nonblank(input.effort) ? input.effort.trim() : metadata.effort,
+  };
+}
+
 export async function runThirdParty(input) {
   const started = performance.now();
   const startedAt = new Date().toISOString();
@@ -207,8 +214,7 @@ export async function runThirdParty(input) {
       round, reviewer: id, snapshot_id: state.snapshot_id,
       adapter: reviewer.adapter,
       display_name: reviewer.display_name,
-      model: nonblank(input.model) ? input.model.trim() : metadata.model,
-      effort: nonblank(input.effort) ? input.effort.trim() : metadata.effort,
+      ...reviewSelection(input, metadata),
       timings_ms: timings,
       started_at: startedAt,
       ...inconclusive('awaiting_receipt', 'Awaiting independent review receipt'),
