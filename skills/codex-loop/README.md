@@ -174,7 +174,19 @@ codex-loop/
 
 在 `scripts/` 下执行。默认配置位于 `~/.config/codex-loop/config.json`，用 `CODEX_LOOP_CONFIG` 可切换配置文件。下例的 `review-agent review` 代表你已安装、可从 stdin 读取提示的只读命令，请按本机入口替换。
 
-默认评分由只读子代理完成。可用 `./config-codex-loop.ps1 -Action set-gate -AssessorProvider typesafe` 启用 Jev，按需设置 `-JevModel`、`-JevEndpoint`、`-JevTimeoutSec`、`-JevLongContext`。密钥手动保存在本机 `risk_gate.jev_api_key`，或由环境变量 `TYPESAFE_API_KEY` 提供。`show` 掩码显示密钥，`doctor` 离线报告来源。启用后会向端点发送任务与净 diff；缺密钥、结果不确定或接口故障时交回原只读子代理。
+默认由只读子代理评分。运行 `./config-codex-loop.ps1 -Action set-gate -AssessorProvider typesafe` 启用 Jev，追加 `-JevLongContext:$true` 可启用长上下文。模型、端点和总超时可分别用 `-JevModel`、`-JevEndpoint`、`-JevTimeoutSec` 设置。Jev 会向端点发送任务与净 diff，缺密钥、命中回退条件或接口故障时交由只读子代理评分。
+
+也可以将下面三个字段合并到 `~/.config/codex-loop/config.json` 的 `risk_gate`，保留其余门禁字段和既有审查者配置。密钥可手动填入 `risk_gate.jev_api_key`，省略或设为 `null` 时读取环境变量 `TYPESAFE_API_KEY`。`show` 掩码显示密钥，`doctor` 离线报告来源。
+
+```json
+{
+  "risk_gate": {
+    "enabled": true,
+    "assessor_provider": "typesafe",
+    "jev_long_context": true
+  }
+}
+```
 
 ```powershell
 # 可选：调整跨进程派单并发上限（默认 4）
@@ -188,10 +200,12 @@ if (!$config.should_skip) {
     $result = ./gate-codex-loop.ps1 -Action assess -RunDir $run -WorkDir $work -SnapshotId $s.snapshot_id -Task $goal | ConvertFrom-Json
     $score = $result.assessment
     if ($result.next_action -eq 'run_subagent') {
-        # $assessmentJson 来自干净只读子代理，$elapsedMs 为该次评分实测耗时
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        # 在此派发只读子代理，等到取得它返回的 $assessmentJson
+        $sw.Stop()
         $assessment = $assessmentJson | ConvertFrom-Json -AsHashtable
         $assessment.assessor = @{ provider = 'subagent'; model = $config.config_snapshot.risk_gate.assessor_model
-            latency_ms = $elapsedMs; fallback_reason = $result.fallback_reason }
+            latency_ms = [int64]$sw.ElapsedMilliseconds; fallback_reason = $result.fallback_reason }
         $score = ./gate-codex-loop.ps1 -Action record-score -RunDir $run -SnapshotId $s.snapshot_id -AssessmentJson (ConvertTo-Json $assessment -Compress -Depth 6) | ConvertFrom-Json
     }
     if ($result.next_action -in @('run_review', 'already_locked') -or $score.decision -eq 'trigger') {

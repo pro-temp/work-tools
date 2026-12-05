@@ -120,7 +120,7 @@ function assessorMetadata(a) {
   return meta;
 }
 
-function score(state, input) {
+function score(state, input, options = {}) {
   const a = input.assessment;
   const providedIds = [input.snapshotId, a?.snapshot_id].filter((v) => v !== undefined && v !== null && v !== '');
   if (!state.snapshot_id || !providedIds.length || providedIds.some((id) => id !== state.snapshot_id)) {
@@ -142,7 +142,7 @@ function score(state, input) {
   let decision;
   if (a.inconclusive) decision = 'needs_user';
   else if (state.gate_locked) decision = 'trigger';
-  else if (a.confidence === 'low' && borderline) decision = 'needs_user';
+  else if (a.confidence === 'low' && borderline && options.jevPolicy !== true) decision = 'needs_user';
   else if (total_score >= threshold) decision = 'trigger';
   else if (atFloor) decision = nonblank(a.high_risk_path_evidence) ? 'trigger' : 'needs_user';
   else decision = 'skip_low';
@@ -210,7 +210,7 @@ async function commitAssessment(input, prepared) {
     if (JSON.stringify(current) !== JSON.stringify(prepared.state)) throw new Error('Gate changed during assess; the Jev score was discarded');
     readVerifiedPatch(runDir, current.snapshot_id);
     if (prepared.batchId && !current.batch_id) current.batch_id = prepared.batchId;
-    const assessment = score(current, { ...input, assessment: result.assessment });
+    const assessment = score(current, { ...input, assessment: result.assessment }, { jevPolicy: true });
     return { ok: true, assessed: true, next_action: assessment.decision === 'trigger' ? 'run_review' : 'finalize', assessment };
   });
 }

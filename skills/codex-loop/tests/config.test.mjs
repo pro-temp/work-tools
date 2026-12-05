@@ -48,6 +48,33 @@ test('Jev is opt-in, validated on disk, redacted in show and diagnosed offline',
   }
 });
 
+test('masked Jev keys cannot be written back or used from a manually edited config', async t => {
+  temporary(t);
+  await configAction('set-gate', { gate: { jev_api_key: 'from-gate' } });
+  await configAction('set-reviewer', { reviewer: 'audit', settings: { ...cli,
+    extra_env: { TypeSafe_Api_Key: 'from-reviewer', OTHER: '[REDACTED]', EMPTY: '' } } });
+  const good = readFileSync(configPath());
+  const show = await configAction('show', {});
+  const reviewer = show.third_party_reviewers.reviewers.audit;
+  assert.deepEqual(reviewer.extra_env, { TypeSafe_Api_Key: '[REDACTED]', OTHER: '[REDACTED]', EMPTY: '' });
+  const gateError = /risk_gate\.jev_api_key.*\[REDACTED\].*real key.*null/;
+  const reviewerError = /audit\.extra_env\.TypeSafe_Api_Key.*\[REDACTED\].*real key/;
+  await assert.rejects(configAction('set-gate', { gate: show.risk_gate }), gateError);
+  assert.deepEqual(readFileSync(configPath()), good);
+  await assert.rejects(configAction('set-reviewer', { reviewer: 'audit', settings: reviewer }), reviewerError);
+  assert.deepEqual(readFileSync(configPath()), good);
+
+  const disk = JSON.parse(good);
+  for (const [config, error] of [
+    [{ ...disk, risk_gate: show.risk_gate }, gateError],
+    [{ ...disk, third_party_reviewers: show.third_party_reviewers }, reviewerError],
+  ]) {
+    writeFileSync(configPath(), JSON.stringify(config));
+    assert.throws(readConfig, error);
+    for (const action of ['show', 'doctor']) await assert.rejects(configAction(action, {}), error);
+  }
+});
+
 test('absent config, atomic edits, default selection, enable/disable, remove and clear', async (t) => {
   temporary(t);
   assert.equal(readConfig().configured, false);

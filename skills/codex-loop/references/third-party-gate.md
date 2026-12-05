@@ -42,10 +42,10 @@
 | `jev_model` | 默认 `jev-1.14.0`，可指定其他非空模型名或别名。 |
 | `jev_api_key` | 手动在本地 JSON 填非空字符串；省略或设为 `null` 时读取 `TYPESAFE_API_KEY`。密钥没有 CLI 参数。 |
 | `jev_endpoint` | 默认 `https://api.typesafe.ai/v1/systemone`。支持 HTTPS，环回 `127.0.0.1`、`localhost`、`[::1]` 支持 HTTP。 |
-| `jev_timeout_sec` | 默认 15 秒，整数 1–2147483。每次快筛至多请求一次。 |
+| `jev_timeout_sec` | 整数 1–2147483，默认 15 秒。请求与正文读取共用该时限，仅当连接在 TLS 握手建立前以 `ECONNRESET` 断开时，在剩余时间内补发一次。 |
 | `jev_long_context` | 默认 `false`。启用后发送长上下文请求头。 |
 
-`show` 掩码显示 Jev 密钥，`set-gate` 修改其他字段会保留原值。`doctor.assessor` 离线报告模型、密钥来源和可用性。门禁账本只记公开设置。独审进程仅在其自身 `extra_env` 显式配置时获得该环境密钥；用 `set-reviewer` 替换整条配置时需保留本地原值，避免回写掩码。
+`show` 掩码显示 Jev 密钥，`set-gate` 修改其他字段会保留原值。`doctor.assessor` 离线报告模型、密钥来源和可用性。门禁账本只记公开设置。独审进程仅在其自身 `extra_env` 显式配置时获得该环境密钥。用 `set-reviewer` 替换已有项时须填写要保留的密钥原值。配置校验会拒绝 Jev 密钥字段中的 `[REDACTED]`。
 
 ## 导出快照与独立静态评分
 
@@ -70,8 +70,9 @@ $result = ./gate-codex-loop.ps1 -Action assess -RunDir $run -WorkDir $work -Snap
 ```
 
 - `run_review` 送独审，`finalize` 终检。`already_locked` 沿用已锁定门禁，按已有回执与剩余轮次续办。快照过期、补丁被改写或请求期间账本漂移会报错，重新核对现场。
-- `run_subagent` 按下方协议实查并记分。尚未启用 Jev、缺密钥、归属警告、非静态二进制、超出上下文或 HTTP 故障都走此路径。图片补丁省略二进制编码并保留文件标记；按 UTF-8 字节保守估算，默认整单 64k、每题含共享上下文 32k，长上下文均为 262k。
-- Jev 并行选择离散的范围与风险档位。缺调用方概率 ≥0.6、两项最低置信度 <0.55 且落入临界区、选中低风险但高危档合计概率 ≥0.35，或仅风险下限命中而缺实际路径证据，均回退实查。其余按同一评分表入账。最低置信度 ≥0.8 记高，0.55 至不足 0.8 记中。
+- `run_subagent` 按下方协议实查并记分。尚未启用 Jev、缺密钥、归属警告、非图片二进制、超出预算或接口故障都走此路径。文本 diff 完整发送，图片补丁保留省略标记。本地仅检查最终 JSON 请求体的 32 MiB 上限。服务端计算 token 窗口，HTTP 400 正文中的 `detail.error_type` 为 `max_tokens_exceeded` 时与本地超限同记 `context_budget_exceeded`。其余 400 记 `http_error`。[TypeSafe 请求限制与错误](https://docs.typesafe.ai/api/errors)
+- Jev 分别选择范围与风险档位，取两题置信度的较小值。低于 0.55 记低，0.55 至不足 0.80 记中，达到 0.80 记高。缺调用方上下文概率 ≥0.6、所选风险低于下限但高危档合计概率 ≥0.35、总分未达阈值但所选风险达到下限，这三种情况优先回退实查。
+- 通过上述三项检查后，总分达到阈值即触发独审。总分恰差一分且置信度低时回退实查，其余低于阈值的结果直接记 `skipped_low`。
 
 **只读子代理评分协议**：主控创建干净、只读的独立子代理（使用配置的 `assessor_model`）。**只提供目标、验收条件、快照、净 Diff、规模统计、归属警告与源码读权限；严格隔离本轮讨论、原审结论、主控倾向与候选评分。**
 
@@ -82,15 +83,18 @@ $result = ./gate-codex-loop.ps1 -Action assess -RunDir $run -WorkDir $work -Snap
 只输出 JSON：{"scope":0-3,"risk":0-4,"confidence":"high|medium|low","inconclusive":false,"rationale":"...","watch_points":[...]}。仅在已定位高风险路径时附带 high_risk_path_evidence 字段（填真实 file:line 与调用链，未定位时省略）。无法判断时设 inconclusive:true 并写明缺失事实。规模与总分由脚本计算。
 ```
 
-将子代理实际输出的 `$assessmentJson` 与本轮快照绑定。回退本身不写账，由主控在记分时附上原回退原因、实际模型与实测评分耗时，供 Viewer 展示：
+派发子代理前启动计时，取得实际输出 `$assessmentJson` 后停止。主控将结果与本轮快照绑定，并记入原回退原因、实际模型和整数毫秒耗时，供 Viewer 展示。
 
 ```powershell
+$sw = [Diagnostics.Stopwatch]::StartNew()
+# 在此派发只读子代理并等待 $assessmentJson
+$sw.Stop()
 $a = $assessmentJson | ConvertFrom-Json -AsHashtable
-$a.assessor = @{ provider = 'subagent'; model = $actualModel; latency_ms = $elapsedMs; fallback_reason = $result.fallback_reason }
+$a.assessor = @{ provider = 'subagent'; model = $actualModel; latency_ms = [int64]$sw.ElapsedMilliseconds; fallback_reason = $result.fallback_reason }
 ./gate-codex-loop.ps1 -Action record-score -RunDir $run -SnapshotId $s.snapshot_id -AssessmentJson (ConvertTo-Json $a -Compress -Depth 6)
 ```
 
-总分 = `volume + scope + risk`，默认总分 ≥6 或实际执行路径 `risk` ≥3 触发独审（单凭风险下限触发必须带 `high_risk_path_evidence`）。无法得出结论、单凭风险下限缺路径证据，或未锁定时低置信度且落入临界区（`max(总分-阈值, 风险-下限)` ∈ `[-1, +1]`）时，按账本交用户裁决。低于双线记 `skipped_low`；一旦触发锁定，后续降分仍须独审。
+手工 `record-score` 的总分为 `volume + scope + risk`，默认总分 ≥6 或实际执行路径 `risk` ≥3 触发独审（单凭风险下限触发必须带 `high_risk_path_evidence`）。无法得出结论、单凭风险下限缺路径证据，或未锁定时低置信度且落入临界区（`max(总分-阈值, 风险-下限)` ∈ `[-1, +1]`）时，按账本交用户裁决。低于双线记 `skipped_low`。一旦触发锁定，后续降分仍须独审。
 
 ## 中性送审、零信任复核、申诉与交付
 

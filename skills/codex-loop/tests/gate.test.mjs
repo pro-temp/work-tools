@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:net';
 import { join } from 'node:path';
 import test from 'node:test';
 import { configAction } from '../scripts/lib/config.mjs';
@@ -18,7 +19,11 @@ async function jevGate(t, gate = {}) {
   f.write('tracked', 'new line\n');
   const { snapshot_id } = await f.action('snapshot');
   const assess = (input = {}) => f.action('assess', { snapshotId: snapshot_id, task: '核对目标与验收', ...input });
-  return { ...f, mock, assess, snapshotId: snapshot_id };
+  const assessWith = response => {
+    mock.reply = (_req, res) => res.end(JSON.stringify(response));
+    return assess();
+  };
+  return { ...f, mock, assess, assessWith, snapshotId: snapshot_id };
 }
 
 test('Jev uses one typed request, commits discrete scores, and never re-assesses a locked gate', async t => {
@@ -85,7 +90,6 @@ test('preflight rejects stale or tampered snapshots and routes local fallbacks w
   await f.action('check-config');
   await retry('missing_api_key');
   process.env.TYPESAFE_API_KEY = 'test-credential';
-  await retry('context_budget_exceeded', { task: '验'.repeat(11000) });
   await assert.rejects(f.assess({ task: '' }), /Task/);
   f.write('existing', 'untracked');
   await f.action('capture-baseline');
@@ -99,17 +103,39 @@ test('preflight rejects stale or tampered snapshots and routes local fallbacks w
   assert.equal(f.mock.requests.length, 0);
 });
 
+test('both Jev context modes send the complete large diff and the serialized body limit is inclusive', async t => {
+  const f = await jevGate(t);
+  f.write('tracked', '验'.repeat(118_500) + '\n');
+  const { snapshot_id: snapshotId } = await f.action('snapshot');
+  const patch = readFileSync(join(f.runDir, 'final-diff.patch'), 'utf8');
+  for (const longContext of [false, true]) {
+    await configAction('set-gate', { gate: { jev_long_context: longContext } });
+    await f.action('check-config');
+    assert.equal((await f.assess({ snapshotId })).next_action, 'finalize');
+    const { body, headers } = f.mock.requests.at(-1);
+    assert.equal(body.state.diff, patch);
+    assert.equal(headers['typesafe-danger-zone-long-context'], longContext ? 'true' : undefined);
+  }
+  const { body } = f.mock.requests.at(-1);
+  const remaining = 32 * 1024 * 1024 - Buffer.byteLength(JSON.stringify(body));
+  const task = body.state.task + 'x'.repeat(remaining);
+  assert.equal((await f.assess({ snapshotId, task })).next_action, 'finalize');
+  const before = readGate(f.runDir);
+  assert.equal((await f.assess({ snapshotId, task: task + 'x' })).fallback_reason, 'context_budget_exceeded');
+  assert.deepEqual(readGate(f.runDir), before);
+  assert.equal(f.mock.requests.length, 3);
+});
+
 test('Jev strips Git binary bodies, preserves adjacent text diffs, and defers opaque binaries', async t => {
   const f = await jevGate(t, { jev_long_context: true });
   f.write('asset.png', Buffer.from([0, 1, 0, 255]));
   const snap = await f.action('snapshot');
-  assert.equal((await f.assess({ snapshotId: snap.snapshot_id, task: 'x'.repeat(35000) })).assessed, true);
+  assert.equal((await f.assess({ snapshotId: snap.snapshot_id })).assessed, true);
   const { diff } = f.mock.requests[0].body.state;
   assert.match(diff, /asset\.png/);
   assert.match(diff, /二进制文件内容已省略/);
   assert.match(diff, /\+new line/);
   assert.doesNotMatch(diff, /literal \d|GIT binary patch/);
-  assert.equal((await f.assess({ snapshotId: snap.snapshot_id, task: 'x'.repeat(262000) })).fallback_reason, 'context_budget_exceeded');
   f.write('change.bin', Buffer.from([0, 2]));
   const opaque = await f.action('snapshot');
   assert.equal((await f.assess({ snapshotId: opaque.snapshot_id })).fallback_reason, 'binary_context_required');
@@ -125,12 +151,20 @@ test('Jev errors and uncertain answers defer exactly once without modifying the 
     assert.deepEqual(readGate(f.runDir), before);
     assert.equal(f.mock.requests.length, ++requests);
   };
-  for (const [code, reason] of [[401, 'auth_error'], [429, 'rate_limited'], [500, 'http_error']]) {
-    f.mock.reply = (_req, res) => { res.writeHead(code); res.end('fixture-secret'); };
+  const tokenError = '{"detail":{"error_type":"max_tokens_exceeded"}}';
+  for (const [code, body, reason] of [
+    [400, tokenError, 'context_budget_exceeded'],
+    [400, '{"detail":{"error_type":"invalid_request","message":"max_tokens_exceeded"}}', 'http_error'],
+    [400, '{"detail":"max_tokens_exceeded"}', 'http_error'], [400, 'null', 'http_error'], [400, '<html>', 'http_error'],
+    [401, '', 'auth_error'], [403, '', 'auth_error'], [429, '', 'rate_limited'], [500, tokenError, 'http_error'],
+  ]) {
+    f.mock.reply = (_req, res) => { res.writeHead(code); res.end(body); };
     await check(reason);
   }
   f.mock.reply = req => req.socket.destroy();
   await check('network_error');
+  f.mock.reply = () => {};
+  await check('timeout');
   f.mock.reply = (_req, res) => { res.writeHead(200); res.write('{'); };
   await check('timeout');
   f.mock.reply = (_req, res) => res.end('<html>');
@@ -144,10 +178,6 @@ test('Jev errors and uncertain answers defer exactly once without modifying the 
     ['invalid_response', a => { delete a.risk.probabilities[4]; }],
     ['invalid_response', a => { a.risk.probabilities[3] = -0.2; }],
     ['invalid_response', a => { a.risk.probabilities[3] = 0.5; }],
-    ['needs_caller_context', a => { a.needs_caller_context.noul = 0.6; }],
-    ['low_confidence_borderline', a => { a.scope.confidence = 0.549; }],
-    ['high_risk_probability_mass', a => { a.risk.probabilities = { 0: 0.1, 1: 0.1, 2: 0.45, 3: 0.2, 4: 0.15 }; }],
-    ['needs_high_risk_path_evidence', a => { a.risk = jevResponse(0, 3).answers.risk; }],
   ]) {
     const result = jevResponse(0, 2);
     setup(result.answers);
@@ -161,6 +191,124 @@ test('Jev errors and uncertain answers defer exactly once without modifying the 
   assert.equal((await f.assess()).assessment.confidence, 'medium');
   f.write('tracked', 'edited after snapshot');
   assert.equal((await f.action('finalize')).ok, false);
+});
+
+test('Jev accepts the rounding bound for each choice count and still requires a maximizing choice', async t => {
+  const f = await jevGate(t);
+  for (const [field, probabilities, valid] of [
+    ['scope', [0.68, 0.1, 0.1, 0.1], true], ['scope', [0.72, 0.1, 0.1, 0.1], true],
+    ['scope', [0.67, 0.1, 0.1, 0.1], false], ['scope', [0.73, 0.1, 0.1, 0.1], false],
+    ['risk', [0.575, 0.1, 0.1, 0.1, 0.1], true], ['risk', [0.625, 0.1, 0.1, 0.1, 0.1], true],
+    ['risk', [0.57, 0.1, 0.1, 0.1, 0.1], false], ['risk', [0.63, 0.1, 0.1, 0.1, 0.1], false],
+    ['scope', [0.4999996, 0.5000004, 0, 0], true], ['scope', [0.499999, 0.500001, 0, 0], false],
+  ]) {
+    const response = jevResponse();
+    response.answers[field].probabilities = { ...probabilities };
+    const result = await f.assessWith(response);
+    if (valid) assert.equal(result.assessment.decision, 'skip_low', String(probabilities));
+    else assert.equal(result.fallback_reason, 'invalid_response', String(probabilities));
+  }
+});
+
+test('low confidence Jev scores respect hard fallbacks and commit the matching ledger status and action', async t => {
+  const f = await jevGate(t, { threshold: 4, high_risk_floor: 2 });
+  const low = (scope, risk) => {
+    const response = jevResponse(scope, risk);
+    response.answers.scope.confidence = 0.549;
+    return response;
+  };
+  const below = low(1, 1);
+  below.answers.risk.probabilities = { 0: 0.2, 1: 0.451, 2: 0.03, 3: 0.281, 4: 0.038 };
+  const skipped = await f.assessWith(below);
+  const ledger = readGate(f.runDir);
+  assert.deepEqual(ledger.assessment, skipped.assessment);
+  assert.deepEqual([skipped.assessment.confidence, skipped.assessment.decision, ledger.final_status, skipped.next_action],
+    ['low', 'skip_low', 'skipped_low', 'finalize']);
+  assert.equal((await f.action('finalize')).ok, true);
+
+  const defer = async (response, reason) => {
+    assert.deepEqual(await f.assessWith(response), { ok: true, assessed: false, next_action: 'run_subagent',
+      snapshot_id: f.snapshotId, fallback_reason: reason });
+    assert.deepEqual(readGate(f.runDir), ledger);
+  };
+  const near = low(2, 1);
+  await defer(near, 'low_confidence_borderline');
+  // The three high-risk buckets total 0.35, represented in JS as 0.3499999999999999.
+  near.answers.risk.probabilities = { 0: 0.2, 1: 0.45, 2: 0.03, 3: 0.282, 4: 0.038 };
+  await defer(near, 'high_risk_probability_mass');
+  near.answers.needs_caller_context.noul = 0.6;
+  await defer(near, 'needs_caller_context');
+  await defer(low(1, 2), 'needs_high_risk_path_evidence');
+
+  const manual = await f.action('record-score', { snapshotId: f.snapshotId, jevPolicy: true,
+    assessment: { ...assessment, scope: 3, risk: 1, confidence: 'low', assessor: { provider: 'typesafe' } } });
+  assert.equal(manual.decision, 'needs_user');
+  assert.equal(readGate(f.runDir).final_status, 'needs_user');
+
+  const triggered = await f.assessWith(low(3, 1));
+  const locked = readGate(f.runDir);
+  assert.deepEqual(locked.assessment, triggered.assessment);
+  assert.deepEqual([triggered.assessment.confidence, triggered.assessment.decision, locked.final_status, triggered.next_action],
+    ['low', 'trigger', 'pending_review', 'run_review']);
+  assert.equal(locked.gate_locked, true);
+});
+
+test('Jev retries a pre-handshake TLS reset once with the original request and deadline', async t => {
+  const f = await jevGate(t);
+  let disconnect = socket => socket.destroy();
+  const peer = createServer(socket => socket.once('data', () => disconnect(socket)));
+  await new Promise(resolve => peer.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => peer.close(resolve)));
+  const tlsEndpoint = 'https://127.0.0.1:' + peer.address().port;
+  const nativeFetch = globalThis.fetch;
+  let attemptMs;
+  const fetchFromPeer = async (_url, request) => {
+    const start = performance.now();
+    try { return await nativeFetch(tlsEndpoint, request); }
+    finally { attemptMs = performance.now() - start; }
+  };
+  const attempts = t.mock.method(globalThis, 'fetch');
+  attempts.mock.mockImplementationOnce(fetchFromPeer);
+  const recovered = await f.assess();
+  assert.equal(recovered.next_action, 'finalize');
+  assert.ok(recovered.assessment.assessor.latency_ms >= Math.floor(attemptMs));
+  assert.equal(attempts.mock.callCount(), 2);
+  const [first, second] = attempts.mock.calls;
+  const beforeHandshake = /disconnected before secure TLS connection was established/i;
+  await assert.rejects(first.result, ({ cause }) => cause.code === 'ECONNRESET' && beforeHandshake.test(cause.message));
+  assert.equal(first.arguments[0], second.arguments[0]);
+  assert.equal(first.arguments[1].signal, second.arguments[1].signal);
+  assert.equal(first.arguments[1].body, second.arguments[1].body);
+  assert.equal(f.mock.requests.length, 1);
+
+  attempts.mock.resetCalls();
+  attempts.mock.mockImplementation(fetchFromPeer);
+  assert.equal((await f.assess()).fallback_reason, 'network_error');
+  assert.equal(attempts.mock.callCount(), 2);
+
+  attempts.mock.resetCalls();
+  disconnect = socket => socket.resetAndDestroy();
+  assert.equal((await f.assess()).fallback_reason, 'network_error');
+  assert.equal(attempts.mock.callCount(), 1);
+  await assert.rejects(attempts.mock.calls[0].result, ({ cause }) => cause.code === 'ECONNRESET' && !beforeHandshake.test(cause.message));
+});
+
+test('a disconnect after Jev response headers does not resend the request', async t => {
+  const f = await jevGate(t);
+  let partial;
+  const nativeFetch = globalThis.fetch;
+  const attempts = t.mock.method(globalThis, 'fetch', async (...args) => {
+    const response = await nativeFetch(...args);
+    partial.destroy();
+    return response;
+  });
+  for (const [status, reason] of [[200, 'network_error'], [400, 'http_error']]) {
+    attempts.mock.resetCalls();
+    f.mock.reply = (_req, res) => { partial = res; res.writeHead(status); res.write('{'); };
+    assert.equal((await f.assess()).fallback_reason, reason);
+    assert.equal(attempts.mock.callCount(), 1);
+    assert.equal((await attempts.mock.calls[0].result).bodyUsed, true);
+  }
 });
 
 test('assess releases the lock during HTTP and discards results after concurrent edits', async t => {

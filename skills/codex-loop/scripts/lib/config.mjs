@@ -7,6 +7,7 @@ import { jsonCli, nonblank, readOptional, withFileLock, writeJson } from './revi
 export { configPath, DEFAULT_MAX_CONCURRENCY };
 export const defaultGate = Object.freeze({ enabled: true, threshold: 6, high_risk_floor: 3, assessor_model: 'flash' });
 const jevFields = ['assessor_provider', 'jev_model', 'jev_api_key', 'jev_endpoint', 'jev_timeout_sec', 'jev_long_context'];
+const REDACTED = '[REDACTED]';
 export const defaultJevModel = 'jev-1.14.0';
 export function jevKeySource(gate) {
   if (nonblank(gate.jev_api_key)) return 'config';
@@ -37,7 +38,10 @@ function validateConfig(value) {
     && nonblank(gate.assessor_model), 'Invalid risk_gate (enabled, threshold 0–10, high_risk_floor 0–4, assessor_model)');
   if ('assessor_provider' in gate) check(['subagent', 'typesafe'].includes(gate.assessor_provider), 'Invalid assessor_provider');
   if ('jev_model' in gate) check(nonblank(gate.jev_model), 'Invalid jev_model');
-  if ('jev_api_key' in gate) check(gate.jev_api_key === null || nonblank(gate.jev_api_key), 'Invalid jev_api_key');
+  if ('jev_api_key' in gate) {
+    check(gate.jev_api_key === null || nonblank(gate.jev_api_key), 'Invalid jev_api_key');
+    check(gate.jev_api_key !== REDACTED, `risk_gate.jev_api_key cannot store the ${REDACTED} placeholder. Provide a real key or set it to null.`);
+  }
   if ('jev_endpoint' in gate) {
     const endpoint = gate.jev_endpoint;
     check(nonblank(endpoint) && /^https?:\/\//i.test(endpoint) && URL.canParse(endpoint), 'Invalid jev_endpoint');
@@ -60,8 +64,15 @@ function validateConfig(value) {
     }
     if ('notes' in r) check(typeof r.notes === 'string', `${id}: invalid notes`);
     if ('timeout_sec' in r) check(r.timeout_sec === null || (Number.isInteger(r.timeout_sec) && r.timeout_sec > 0 && r.timeout_sec * 1000 <= 2147483647), `${id}: invalid timeout_sec`);
-    if ('extra_env' in r) check(isRecord(r.extra_env) && Object.entries(r.extra_env).every(([k, v]) =>
-      k.length && !/[=\0]/.test(k) && typeof v === 'string' && !v.includes('\0')), `${id}: invalid extra_env`);
+    if ('extra_env' in r) {
+      check(isRecord(r.extra_env), `${id}: invalid extra_env`);
+      for (const [key, value] of Object.entries(r.extra_env)) {
+        check(key.length && !/[=\0]/.test(key) && typeof value === 'string' && !value.includes('\0'), `${id}: invalid extra_env`);
+        if (key.toUpperCase() === 'TYPESAFE_API_KEY') {
+          check(value !== REDACTED, `${id}.extra_env.${key} cannot store the ${REDACTED} placeholder. Provide a real key or remove the entry.`);
+        }
+      }
+    }
   }
   return value;
 }
@@ -119,10 +130,10 @@ export async function configAction(action, input) {
   if (action === 'doctor') return doctor(readConfig());
   if (action === 'show') {
     const config = readConfig();
-    if (config.risk_gate.jev_api_key) config.risk_gate.jev_api_key = '[REDACTED]';
+    if (config.risk_gate.jev_api_key) config.risk_gate.jev_api_key = REDACTED;
     for (const reviewer of Object.values(config.third_party_reviewers.reviewers)) {
       for (const key of Object.keys(reviewer.extra_env ?? {})) {
-        if (key.toUpperCase() === 'TYPESAFE_API_KEY') reviewer.extra_env[key] = '[REDACTED]';
+        if (key.toUpperCase() === 'TYPESAFE_API_KEY') reviewer.extra_env[key] = REDACTED;
       }
     }
     return config;

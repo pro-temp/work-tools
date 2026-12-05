@@ -24,11 +24,13 @@ function validChoice(answer, criteria) {
   if (answer?.type !== 'choice' || typeof answer.choice !== 'string' || !Object.hasOwn(criteria, answer.choice)
     || !isProbability(answer.confidence)) return false;
   const p = answer.probabilities;
-  if (!p || typeof p !== 'object' || Array.isArray(p) || Object.keys(p).length !== Object.keys(criteria).length
-    || !Object.keys(criteria).every(key => isProbability(p[key]))) return false;
+  const keys = Object.keys(criteria);
+  if (!p || typeof p !== 'object' || Array.isArray(p) || Object.keys(p).length !== keys.length
+    || !keys.every(key => isProbability(p[key]))) return false;
   const values = Object.values(p);
-  // Allow multi-bucket decimal rounding in serialized probabilities while requiring choice to be a maximizer.
-  return Math.abs(values.reduce((sum, v) => sum + v, 0) - 1) <= 0.01 && Math.max(...values) - p[answer.choice] <= 1e-6;
+  // Each probability rounded to two decimals can shift the sum by 0.005.
+  const tolerance = keys.length * 0.005 + 1e-9;
+  return Math.abs(values.reduce((sum, v) => sum + v, 0) - 1) <= tolerance && Math.max(...values) - p[answer.choice] <= 1e-6;
 }
 
 function validResponse(result) {
@@ -39,7 +41,7 @@ function validResponse(result) {
   });
 }
 
-function prepareBody(model, longContext, task, state, patch, stat) {
+function prepareBody(model, task, state, patch, stat) {
   let unknownBinary = false;
   const diff = patch.toString().split(/(?=^diff --git )/m).map(section => {
     const start = section.indexOf('\nGIT binary patch\n');
@@ -53,12 +55,7 @@ function prepareBody(model, longContext, task, state, patch, stat) {
   const { lines, files, volume } = state.volume_metrics;
   const context = { task, snapshot_id: state.snapshot_id, volume_metrics: { lines, files, volume }, diff_stat: stat, diff };
   const body = JSON.stringify({ model, state: context, questions });
-  const bytes = value => Buffer.byteLength(JSON.stringify(value));
-  const stateBytes = bytes(context);
-  if (Buffer.byteLength(body) > (longContext ? 262000 : 64000) || Object.values(questions)
-    .some(question => stateBytes + bytes(question) > (longContext ? 262000 : 32000))) {
-    return { fallback_reason: 'context_budget_exceeded' };
-  }
+  if (Buffer.byteLength(body) > 32 * 1024 * 1024) return { fallback_reason: 'context_budget_exceeded' };
   return { body };
 }
 
@@ -71,12 +68,10 @@ function interpret(result, model, latency_ms, state, stat) {
   const riskScore = Number(risk.choice);
   const { threshold, high_risk_floor } = state.config_snapshot.risk_gate;
   const total = state.volume_metrics.volume + scopeScore + riskScore;
-  if (confidence === 'low' && Math.abs(Math.max(total - threshold, riskScore - high_risk_floor)) <= 1) {
-    return { fallback_reason: 'low_confidence_borderline' };
-  }
   const highMass = Object.entries(risk.probabilities).reduce((sum, [k, p]) => Number(k) >= high_risk_floor ? sum + p : sum, 0);
-  if (riskScore < high_risk_floor && highMass >= 0.35) return { fallback_reason: 'high_risk_probability_mass' };
+  if (riskScore < high_risk_floor && highMass >= 0.35 - 1e-9) return { fallback_reason: 'high_risk_probability_mass' };
   if (total < threshold && riskScore >= high_risk_floor) return { fallback_reason: 'needs_high_risk_path_evidence' };
+  if (total === threshold - 1 && confidence === 'low') return { fallback_reason: 'low_confidence_borderline' };
   const labels = Object.entries(domains).filter(([key]) => result.answers[key].noul >= 0.5).map(([, label]) => label);
   const overview = stat.trim().split('\n').slice(0, 4).map(line => line.trim()).filter(Boolean);
   const watch_points = [...labels, ...overview];
@@ -89,18 +84,31 @@ function interpret(result, model, latency_ms, state, stat) {
 
 export async function assessJev({ gate, apiKey, state, task, patch, stat }) {
   const model = gate.jev_model ?? defaultJevModel;
-  const prepared = prepareBody(model, gate.jev_long_context, task, state, patch, stat);
+  const prepared = prepareBody(model, task, state, patch, stat);
   if (prepared.fallback_reason) return prepared;
   const headers = { Authorization: 'Bearer ' + apiKey, 'Content-Type': 'application/json' };
   if (gate.jev_long_context) headers['TypeSafe-Danger-Zone-Long-Context'] = 'true';
   const signal = AbortSignal.timeout((gate.jev_timeout_sec ?? 15) * 1000);
+  const endpoint = gate.jev_endpoint ?? 'https://api.typesafe.ai/v1/systemone';
+  const request = { method: 'POST', headers, body: prepared.body, signal, redirect: 'manual' };
   const start = performance.now();
   let result;
   try {
-    const response = await fetch(gate.jev_endpoint ?? 'https://api.typesafe.ai/v1/systemone', {
-      method: 'POST', headers, body: prepared.body, signal, redirect: 'manual',
+    const response = await fetch(endpoint, request).catch(error => {
+      const cause = error?.cause;
+      if (signal.aborted || cause?.code !== 'ECONNRESET' || typeof cause.message !== 'string'
+        || !/disconnected before secure TLS connection was established/i.test(cause.message)) throw error;
+      return fetch(endpoint, request);
     });
     if (!response.ok) {
+      if (response.status === 400) {
+        try {
+          const parsed = JSON.parse(await response.text());
+          return { fallback_reason: parsed?.detail?.error_type === 'max_tokens_exceeded' ? 'context_budget_exceeded' : 'http_error' };
+        } catch {
+          return { fallback_reason: 'http_error' };
+        }
+      }
       await response.body?.cancel();
       if ([401, 403].includes(response.status)) return { fallback_reason: 'auth_error' };
       return { fallback_reason: response.status === 429 ? 'rate_limited' : 'http_error' };
