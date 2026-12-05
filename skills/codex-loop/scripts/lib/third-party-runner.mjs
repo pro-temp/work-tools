@@ -1,12 +1,12 @@
 import { spawn, spawnSync } from 'node:child_process';
-import { createWriteStream, readFileSync, rmSync } from 'node:fs';
+import { createWriteStream, rmSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { getAdapter } from './adapters/index.mjs';
 import { configPath, readConfig } from './config.mjs';
 import { nextRound, readGate, saveGate, storeReview, withGate } from './gate.mjs';
 import { jsonCli, nonblank, readOptional } from './review-io.mjs';
 import { inconclusive } from './review-receipt.mjs';
-import { computeSnapshot, sha256, workspaceChange, workspaceFingerprint } from './review-snapshot.mjs';
+import { verifySnapshot, workspaceChange, workspaceFingerprint } from './review-snapshot.mjs';
 import { isMainModule, writeFileAtomic } from './slots.mjs';
 
 function filePatches(bytes) {
@@ -201,10 +201,7 @@ export async function runThirdParty(input) {
     const configDir = dirname(configPath());
     const verifyStarted = performance.now();
     const diffFile = join(runDir, 'final-diff.patch');
-    const patch = readFileSync(diffFile);
-    if (sha256(patch) !== state.snapshot_id || computeSnapshot(workDir, runDir, false, state.baseline_head).snapshot_id !== state.snapshot_id) {
-      throw new Error('Stale workspace or final-diff.patch; take a new snapshot');
-    }
+    const { patch } = verifySnapshot(workDir, runDir, state);
     const timings = { snapshot_verify_ms: Math.round(performance.now() - verifyStarted), pre_fingerprint_ms: null,
       startup_ms: null, review_run_ms: null, process_ms: null, post_fingerprint_ms: null, total_ms: null };
     const prompt = reviewPrompt(state, patch, input, workDir, runDir, adapter.promptHint?.(reviewer));
@@ -229,8 +226,12 @@ export async function runThirdParty(input) {
     let receipt;
     let log = '';
     try {
+      const inherited = { ...process.env };
+      for (const key of Object.keys(inherited)) {
+        if (key.toUpperCase() === 'TYPESAFE_API_KEY') delete inherited[key];
+      }
       const prepared = adapter.prepare(reviewer, { configDir, id, input, metadata, runDir, workDir, diffFile, prompt,
-        model: reviewMeta.model, effort: reviewMeta.effort, env: { ...process.env, ...reviewer.extra_env },
+        model: reviewMeta.model, effort: reviewMeta.effort, env: { ...inherited, ...reviewer.extra_env },
       });
       tempDir = prepared.tempDir;
       if (prepared.handledByCoordinator) {

@@ -187,6 +187,7 @@ test('list and detail refresh for ledger and standalone review files; summaries 
   const second = await readRunDetail(entry, first.etag);
   assert.equal(second.unchanged, false);
   assert.equal(second.run.gate.total_score, 6);
+  assert.equal(second.run.gate.assessor, null);
   assert.equal(second.run.gate.third_party_reviews[0].model, 'workbuddy/deepseek-v4.1-flash');
   assert.equal(second.run.gate.third_party_reviews[0].effort, 'max');
   assert.equal(second.run.gate.third_party_reviews[0].raw_output, 'VERDICT: CHANGES_REQUESTED\n- [BLOCKING] defect');
@@ -210,8 +211,17 @@ test('list and detail refresh for ledger and standalone review files; summaries 
   const fourth = await readRunDetail(entry, third.etag);
   assert.notEqual(fourth.etag, third.etag);
   state.final_status = 'closed_by_user';
+  const assessor = { provider: 'typesafe', model: 'jev-latest', response_model: 'jev-1.14.0', latency_ms: 182, fallback_reason: null };
+  state.assessment.assessor = { ...assessor, usage: { input_tokens: 12 }, jev_api_key: 'hidden-value', raw_confidence: { scope: 0.8 } };
   f.write('gate-state.json', state);
-  assert.equal((await readRunDetail(entry, fourth.etag)).run.gate.final_status, 'closed_by_user');
+  const gate = (await readRunDetail(entry, fourth.etag)).run.gate;
+  assert.equal(gate.final_status, 'closed_by_user');
+  assert.deepEqual(gate.assessor, assessor);
+  assert.equal(gate.reviewer.model, review.model);
+  assert.equal(Object.hasOwn(f.discover().gate, 'assessor'), false);
+  state.assessment.assessor = { provider: 'subagent', model: 'flash', latency_ms: 4200, fallback_reason: 'needs_caller_context' };
+  f.write('gate-state.json', state);
+  assert.deepEqual((await readRunDetail(entry)).run.gate.assessor, { ...state.assessment.assessor, response_model: null });
   assert.equal(JSON.parse((await readRawFile(entry, 'gate-state.json', 'gate')).content).snapshot_id, 'abc');
   for (const name of ['../gate-state.json', 'gate-state.json', 'third-party-review-1.log', '..\\third-party-review-1.json', 'config.json']) {
     assert.equal((await readRawFile(entry, name, 'third_party_review')).error, 'file-not-found');

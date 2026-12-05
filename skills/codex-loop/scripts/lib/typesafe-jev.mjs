@@ -1,0 +1,115 @@
+import { nonblank } from './review-io.mjs';
+import { defaultJevModel } from './config.mjs';
+
+const scopeCriteria = ['仅注释或独立测试', '单个内部组件', '多个调用方或模块', '跨系统、公共协议或持久化契约'];
+const riskCriteria = ['无执行行为改变', '局部可逆', '影响重要流程但可恢复', '实际触及权限、库存、金额、外部发送或核心写入',
+  '可达越权、不可逆损失或大范围一致性后果'];
+const domains = {
+  touches_auth_or_permission: '身份认证或权限',
+  touches_money_or_inventory: '金额或库存',
+  touches_external_side_effect: '外部发送或其他外部副作用',
+  touches_core_persistence_or_contract: '核心持久化或公共契约',
+};
+const questions = {
+  scope: { type: 'choice', instructions: '按本次改动实际影响的消费者选择范围。', criteria: { ...scopeCriteria } },
+  risk: { type: 'choice', instructions: '按改动可达的执行路径与后果选择风险等级。', criteria: { ...riskCriteria } },
+  needs_caller_context: { type: 'noul', instructions: '仅凭任务和净 diff，是否因缺少跨文件调用方上下文而无法可靠判断范围或风险？' },
+  ...Object.fromEntries(Object.entries(domains).map(([key, label]) => [key, { type: 'noul', instructions: '改动的执行路径是否触及' + label + '？' }])),
+};
+
+export const isProbability = value => typeof value === 'number' && value >= 0 && value <= 1;
+export const isCount = value => Number.isSafeInteger(value) && value >= 0;
+
+function validChoice(answer, criteria) {
+  if (answer?.type !== 'choice' || typeof answer.choice !== 'string' || !Object.hasOwn(criteria, answer.choice)
+    || !isProbability(answer.confidence)) return false;
+  const p = answer.probabilities;
+  if (!p || typeof p !== 'object' || Array.isArray(p) || Object.keys(p).length !== Object.keys(criteria).length
+    || !Object.keys(criteria).every(key => isProbability(p[key]))) return false;
+  const values = Object.values(p);
+  // Allow multi-bucket decimal rounding in serialized probabilities while requiring choice to be a maximizer.
+  return Math.abs(values.reduce((sum, v) => sum + v, 0) - 1) <= 0.01 && Math.max(...values) - p[answer.choice] <= 1e-6;
+}
+
+function validResponse(result) {
+  if (!nonblank(result?.model) || !isCount(result.usage?.input_tokens) || !isCount(result.usage?.output_tokens)) return false;
+  return Object.entries(questions).every(([key, q]) => {
+    const answer = result.answers?.[key];
+    return q.type === 'choice' ? validChoice(answer, q.criteria) : answer?.type === 'noul' && isProbability(answer.noul);
+  });
+}
+
+function prepareBody(model, longContext, task, state, patch, stat) {
+  let unknownBinary = false;
+  const diff = patch.toString().split(/(?=^diff --git )/m).map(section => {
+    const start = section.indexOf('\nGIT binary patch\n');
+    if (start < 0) return section;
+    const header = section.slice(0, start);
+    const file = section.slice(0, section.indexOf('\n'));
+    if (!/\.(?:png|jpe?g|gif|webp|ico)"?$/i.test(file)) unknownBinary = true;
+    return header + '\n[二进制文件内容已省略]\n';
+  }).join('');
+  if (unknownBinary) return { fallback_reason: 'binary_context_required' };
+  const { lines, files, volume } = state.volume_metrics;
+  const context = { task, snapshot_id: state.snapshot_id, volume_metrics: { lines, files, volume }, diff_stat: stat, diff };
+  const body = JSON.stringify({ model, state: context, questions });
+  const bytes = value => Buffer.byteLength(JSON.stringify(value));
+  const stateBytes = bytes(context);
+  if (Buffer.byteLength(body) > (longContext ? 262000 : 64000) || Object.values(questions)
+    .some(question => stateBytes + bytes(question) > (longContext ? 262000 : 32000))) {
+    return { fallback_reason: 'context_budget_exceeded' };
+  }
+  return { body };
+}
+
+function interpret(result, model, latency_ms, state, stat) {
+  const { scope, risk, needs_caller_context } = result.answers;
+  if (needs_caller_context.noul >= 0.6) return { fallback_reason: 'needs_caller_context' };
+  const min = Math.min(scope.confidence, risk.confidence);
+  const confidence = min < 0.55 ? 'low' : min < 0.8 ? 'medium' : 'high';
+  const scopeScore = Number(scope.choice);
+  const riskScore = Number(risk.choice);
+  const { threshold, high_risk_floor } = state.config_snapshot.risk_gate;
+  const total = state.volume_metrics.volume + scopeScore + riskScore;
+  if (confidence === 'low' && Math.abs(Math.max(total - threshold, riskScore - high_risk_floor)) <= 1) {
+    return { fallback_reason: 'low_confidence_borderline' };
+  }
+  const highMass = Object.entries(risk.probabilities).reduce((sum, [k, p]) => Number(k) >= high_risk_floor ? sum + p : sum, 0);
+  if (riskScore < high_risk_floor && highMass >= 0.35) return { fallback_reason: 'high_risk_probability_mass' };
+  if (total < threshold && riskScore >= high_risk_floor) return { fallback_reason: 'needs_high_risk_path_evidence' };
+  const labels = Object.entries(domains).filter(([key]) => result.answers[key].noul >= 0.5).map(([, label]) => label);
+  const overview = stat.trim().split('\n').slice(0, 4).map(line => line.trim()).filter(Boolean);
+  const watch_points = [...labels, ...overview];
+  if (!watch_points.length) watch_points.push('净补丁无文件改动');
+  return { assessment: { scope: scopeScore, risk: riskScore, confidence, inconclusive: false, watch_points,
+    rationale: [scopeCriteria[scopeScore], riskCriteria[riskScore], ...watch_points].join(' · '),
+    assessor: { provider: 'typesafe', model, response_model: result.model, latency_ms, usage: result.usage, fallback_reason: null,
+      raw_confidence: { scope: scope.confidence, risk: risk.confidence, needs_caller_context: needs_caller_context.noul } } } };
+}
+
+export async function assessJev({ gate, apiKey, state, task, patch, stat }) {
+  const model = gate.jev_model ?? defaultJevModel;
+  const prepared = prepareBody(model, gate.jev_long_context, task, state, patch, stat);
+  if (prepared.fallback_reason) return prepared;
+  const headers = { Authorization: 'Bearer ' + apiKey, 'Content-Type': 'application/json' };
+  if (gate.jev_long_context) headers['TypeSafe-Danger-Zone-Long-Context'] = 'true';
+  const signal = AbortSignal.timeout((gate.jev_timeout_sec ?? 15) * 1000);
+  const start = performance.now();
+  let result;
+  try {
+    const response = await fetch(gate.jev_endpoint ?? 'https://api.typesafe.ai/v1/systemone', {
+      method: 'POST', headers, body: prepared.body, signal, redirect: 'manual',
+    });
+    if (!response.ok) {
+      await response.body?.cancel();
+      if ([401, 403].includes(response.status)) return { fallback_reason: 'auth_error' };
+      return { fallback_reason: response.status === 429 ? 'rate_limited' : 'http_error' };
+    }
+    result = await response.json();
+  } catch (error) {
+    if (signal.aborted) return { fallback_reason: 'timeout' };
+    return { fallback_reason: error instanceof SyntaxError ? 'invalid_response' : 'network_error' };
+  }
+  if (!validResponse(result)) return { fallback_reason: 'invalid_response' };
+  return interpret(result, model, Math.round(performance.now() - start), state, stat);
+}

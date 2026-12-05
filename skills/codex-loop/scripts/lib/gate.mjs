@@ -1,9 +1,10 @@
 import { dirname, join } from 'node:path';
 import { getAdapter } from './adapters/index.mjs';
-import { configPath, inRange, readConfig, selectedReviewer } from './config.mjs';
+import { configPath, defaultGate, defaultJevModel, inRange, jevKeySource, readConfig, selectedReviewer } from './config.mjs';
 import { isMainModule, writeFileAtomic } from './slots.mjs';
 import { jsonCli, nonblank, readOptional, withFileLock, writeJson } from './review-io.mjs';
-import { captureBaseline, computeSnapshot, workspaceChange } from './review-snapshot.mjs';
+import { captureBaseline, computeSnapshot, readVerifiedPatch, workspaceChange } from './review-snapshot.mjs';
+import { assessJev, isCount, isProbability } from './typesafe-jev.mjs';
 import { inconclusive, normalizeReceipt } from './review-receipt.mjs';
 
 const ledger = (runDir) => join(runDir, 'gate-state.json');
@@ -43,8 +44,17 @@ function checkConfig(runDir, state, batchId = null) {
   const skip = !config.risk_gate.enabled || id === null;
   const reviewer = config.third_party_reviewers.reviewers[id];
   const metadata = id === null ? null : getAdapter(reviewer.adapter).resolveMetadata(reviewer, ctx);
+  const gate = config.risk_gate;
+  const risk_gate = Object.fromEntries(Object.keys(defaultGate).map(key => [key, gate[key]]));
+  for (const key of ['assessor_provider', 'jev_model', 'jev_long_context']) {
+    if (key in gate) risk_gate[key] = gate[key];
+  }
+  if (gate.assessor_provider === 'typesafe') {
+    risk_gate.jev_model ??= defaultJevModel;
+    risk_gate.jev_long_context ??= false;
+  }
   const config_snapshot = {
-    risk_gate: config.risk_gate,
+    risk_gate,
     reviewer: id === null ? null : {
       id,
       display_name: reviewer.display_name,
@@ -82,6 +92,34 @@ function snapshot(state, { workDir, runDir, multiWorktree }) {
   return { snapshot_id, volume_metrics, attribution_warnings: volume_metrics.attribution_warnings };
 }
 
+function assessorMetadata(a) {
+  if (!['subagent', 'typesafe'].includes(a?.provider)) throw new Error('Invalid assessor.provider');
+  const meta = { provider: a.provider };
+  for (const key of ['model', 'response_model', 'fallback_reason']) {
+    if (!(key in a)) continue;
+    if (a[key] !== null && !nonblank(a[key])) throw new Error('Invalid assessor.' + key);
+    meta[key] = a[key];
+  }
+  if ('latency_ms' in a) {
+    if (!isCount(a.latency_ms)) throw new Error('Invalid assessor.latency_ms');
+    meta.latency_ms = a.latency_ms;
+  }
+  for (const [field, keys, valid] of [
+    ['usage', ['input_tokens', 'output_tokens'], isCount],
+    ['raw_confidence', ['scope', 'risk', 'needs_caller_context'], isProbability],
+  ]) {
+    if (!(field in a)) continue;
+    if (!a[field] || typeof a[field] !== 'object' || Array.isArray(a[field])) throw new Error('Invalid assessor.' + field);
+    meta[field] = {};
+    for (const key of keys) {
+      if (!(key in a[field])) continue;
+      if (!valid(a[field][key])) throw new Error('Invalid assessor.' + field + '.' + key);
+      meta[field][key] = a[field][key];
+    }
+  }
+  return meta;
+}
+
 function score(state, input) {
   const a = input.assessment;
   const providedIds = [input.snapshotId, a?.snapshot_id].filter((v) => v !== undefined && v !== null && v !== '');
@@ -111,11 +149,70 @@ function score(state, input) {
   state.assessment = { snapshot_id: state.snapshot_id, volume, scope: a.scope, risk: a.risk, confidence: a.confidence,
     inconclusive: a.inconclusive, rationale: a.rationale, watch_points: a.watch_points,
     high_risk_path_evidence: a.high_risk_path_evidence ?? '', total_score, decision };
+  if ('assessor' in a) state.assessment.assessor = assessorMetadata(a.assessor);
   if (decision === 'trigger') state.gate_locked = true;
   state.final_status = { trigger: 'pending_review', skip_low: 'skipped_low', needs_user: 'needs_user' }[decision];
   state.final_reason = a.rationale;
   saveGate(input.runDir, state);
   return state.assessment;
+}
+
+function requireScorableGate(state) {
+  if (!state.config_snapshot.reviewer || !state.config_snapshot.risk_gate.enabled) throw new Error('Risk gate is unconfigured or disabled');
+  if (state.pending_external) throw new Error('Record the outstanding MCP review before taking a new snapshot or score');
+}
+
+function subagentFallback(snapshot_id, fallback_reason) {
+  return { ok: true, assessed: false, next_action: 'run_subagent', snapshot_id, fallback_reason };
+}
+
+function patchStat(patch) {
+  return patch.toString().split(/(?=^diff --git )/m).filter((s) => s.startsWith('diff --git ')).map((section) => {
+    const header = section.slice('diff --git '.length, section.indexOf('\n'));
+    const path = header.replace(/^("?)a\/(.+)\1 \1b\/\2\1$/, '$1$2$1');
+    if (section.includes('\nGIT binary patch\n')) return `${path} | Bin`;
+    let added = 0;
+    let deleted = 0;
+    for (const line of section.split('\n')) {
+      if (line.startsWith('+') && !line.startsWith('+++ ')) added++;
+      else if (line.startsWith('-') && !line.startsWith('--- ')) deleted++;
+    }
+    return `${path} | +${added} -${deleted}`;
+  }).join('\n');
+}
+
+function prepareAssessment(state, input, batchId) {
+  const { runDir, snapshotId, task } = input;
+  requireScorableGate(state);
+  if (!snapshotId || snapshotId !== state.snapshot_id) throw new Error('Missing or stale snapshot for assess');
+  if (['closed_by_user', 'passed'].includes(state.final_status)) throw new Error('Snapshot is already finalized: ' + state.final_status);
+  const patch = readVerifiedPatch(runDir, snapshotId);
+  if (state.gate_locked) return { ok: true, assessed: false, next_action: 'already_locked', snapshot_id: snapshotId, reason: 'gate_locked' };
+  const config = readConfig();
+  if (!config.risk_gate.enabled || selectedReviewer(config) === null) throw new Error('Risk gate is unconfigured or disabled');
+  const pinned = state.config_snapshot.risk_gate;
+  if (pinned.assessor_provider !== 'typesafe' || config.risk_gate.assessor_provider !== 'typesafe') return subagentFallback(snapshotId, 'provider_not_enabled');
+  const source = jevKeySource(config.risk_gate);
+  if (!source) return subagentFallback(snapshotId, 'missing_api_key');
+  if (state.volume_metrics.attribution_warnings.length) return subagentFallback(snapshotId, 'attribution_warnings');
+  if (!nonblank(task)) throw new Error('Task must include the goal and acceptance criteria');
+  const apiKey = source === 'config' ? config.risk_gate.jev_api_key : process.env.TYPESAFE_API_KEY;
+  return { state, gate: { ...config.risk_gate, ...pinned }, apiKey, task, patch, stat: patchStat(patch), batchId };
+}
+
+async function commitAssessment(input, prepared) {
+  const { runDir, snapshotId } = input;
+  const result = await assessJev(prepared);
+  if (result.fallback_reason) return subagentFallback(snapshotId, result.fallback_reason);
+  return withGate(runDir, () => {
+    const current = readGate(runDir);
+    // Compare the complete ledger, including batch, snapshot, volume, settings, status and timestamp.
+    if (JSON.stringify(current) !== JSON.stringify(prepared.state)) throw new Error('Gate changed during assess; the Jev score was discarded');
+    readVerifiedPatch(runDir, current.snapshot_id);
+    if (prepared.batchId && !current.batch_id) current.batch_id = prepared.batchId;
+    const assessment = score(current, { ...input, assessment: result.assessment });
+    return { ok: true, assessed: true, next_action: assessment.decision === 'trigger' ? 'run_review' : 'finalize', assessment };
+  });
 }
 
 export function nextRound(state, snapshotId) {
@@ -204,7 +301,7 @@ export async function gateAction(action, input) {
   const { runDir } = input;
   if (action === 'check-config' && !runDir) return checkConfig();
   if (!runDir) throw new Error('RunDir is required');
-  return withGate(runDir, () => {
+  const result = await withGate(runDir, () => {
     const batchId = input.batchId?.trim() || null;
     // Dispatch also captures per-subtask baselines before any gate is opened.
     if (action === 'capture-baseline' && !batchId) return captureBaseline(input.workDir, runDir);
@@ -218,6 +315,7 @@ export async function gateAction(action, input) {
     if (batchId && state?.batch_id && state.batch_id !== batchId) {
       throw new Error(`BatchId conflict: gate-state.json belongs to "${state.batch_id}", received "${batchId}"`);
     }
+    if (action === 'assess' && state) return prepareAssessment(state, input, batchId);
     const newBinding = state && batchId && !state.batch_id;
     if (newBinding) state.batch_id = batchId;
     if (action === 'capture-baseline') {
@@ -253,13 +351,14 @@ export async function gateAction(action, input) {
         return { ok: true, final_status: state.final_status, reason: state.final_reason };
       case 'snapshot':
       case 'record-score':
-        if (!state.config_snapshot.reviewer || !state.config_snapshot.risk_gate.enabled) throw new Error('Risk gate is unconfigured or disabled');
-        if (state.pending_external) throw new Error('Record the outstanding MCP review before taking a new snapshot or score');
+        requireScorableGate(state);
         return action === 'snapshot' ? snapshot(state, input) : score(state, input);
       case 'record-review': return recordExternal(state, input);
       default: throw new Error(`Unknown gate action: ${action}`);
     }
   });
+  if (action === 'assess' && !result.next_action) return commitAssessment(input, result);
+  return result;
 }
 
 if (isMainModule(import.meta.url)) await jsonCli(gateAction);

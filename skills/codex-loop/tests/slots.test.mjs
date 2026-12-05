@@ -63,10 +63,11 @@ test('acquireSlot fails closed on corrupt or invalid config.json', async (t) => 
   const slotsFile = join(root, 'slots.json');
   mkdirSync(dirname(configPath()), { recursive: true });
 
-  for (const raw of ['{', '[]', '{"version":2}', '{"version":1,"max_concurrency":0}', '{"version":1,"max_concurrency":"4"}']) {
+  for (const raw of ['{', '[]', '{"risk_gate":{"jev_api_key":fixture-secret}}', '{"version":2}', '{"version":1,"max_concurrency":0}', '{"version":1,"max_concurrency":"4"}']) {
     writeFileSync(configPath(), raw);
     const res = await acquireSlot({ attempt_id: 'corrupt', run_dir: join(root, 'run'), runner_pid: process.pid }, slotsFile);
     assert.equal(res.ok, false);
     assert.equal(res.error_kind, 'invalid_config');
+    assert.doesNotMatch(res.message, /fixture-sec/);
   }
 });

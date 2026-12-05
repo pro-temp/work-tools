@@ -130,7 +130,7 @@ description: >-
 
 实现闭环或反向审查后实际产生代码改动，在双方验收通过并跑通验证命令后进入门禁（纯计划、纯只读审查、配置管理直接交付）。完整命令、独立评分与中性送审模板见 [third-party-gate.md](references/third-party-gate.md)。
 
-- 纯查询配置运行 `./gate-codex-loop.ps1 -Action check-config`（省略 `-RunDir`）。单任务建账加 `-RunDir $run`；未启用审查者按 `should_skip: true` 免审。多 worktree 切勿对子单目录建账占位，应在主仓集成前于共享门禁目录执行 `check-config -RunDir $batchRun -BatchId $batch` 与 `capture-baseline`，集成并联合验证后统一 `snapshot -MultiWorktree`、由干净只读 `assessor_model` 静态评分。
+- `check-config` 纯查询省略 `-RunDir`，单任务建账加 `-RunDir $run`，`should_skip: true` 免审。多 worktree 勿对子单建账，主仓集成前在共享目录执行 `check-config -RunDir $batchRun -BatchId $batch` 与 `capture-baseline`，联合验证后统一 `snapshot -MultiWorktree`。快照后执行 `assess`，按 `next_action` 续办；`run_subagent` 交干净只读子代理评分并 `record-score`。
 - 达阈值或实际高风险路径触发时锁定快照送独立审查（静态核查源码，不跑测试）。**主控对第三方阻断同样零信任逐条核验源码**：成立则修并重拍快照复审，不成立则保留原回执走 `-Appeal` 源码反证；证据不足、现场篡改、边界争议或两轮后仍阻断时用「用户裁决卡」交用户拍板。交付前必须执行 `finalize -RunDir $run -WorkDir $work` 通过。
 - **干净交付**：说明实际改动、跑过的检查与结果、值得注意的自主假设与未验证项；**严禁复读 Codex 免责套话**。含面向用户的 UI 文案/状态标签时顺手精简（状态标签 2–4 字短促直白）。摘要含 `desktop_url` 时附上完整 URI 链接供用户继续聊。
 

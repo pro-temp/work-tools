@@ -9,6 +9,23 @@ const diffFlags = ['--no-renames', '--no-ext-diff', '--no-textconv', '--no-color
 const patchFlags = [...diffFlags, '--binary', '--full-index', '--src-prefix=a/', '--dst-prefix=b/'];
 export const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
 
+export function readVerifiedPatch(runDir, snapshotId) {
+  const patch = readFileSync(join(runDir, 'final-diff.patch'));
+  if (sha256(patch) !== snapshotId) {
+    throw new Error('Stale workspace or final-diff.patch; take a new snapshot');
+  }
+  return patch;
+}
+
+export function verifySnapshot(workDir, runDir, state) {
+  const patch = readVerifiedPatch(runDir, state.snapshot_id);
+  const current = computeSnapshot(workDir, runDir, state.volume_metrics.multi_worktree, state.baseline_head);
+  if (current.snapshot_id !== state.snapshot_id) {
+    throw new Error('Stale workspace or final-diff.patch; take a new snapshot');
+  }
+  return { ...current, patch };
+}
+
 function revParseWithHead(workDir, paths = []) {
   try {
     return git(['rev-parse', ...paths, '--verify', '--quiet', 'HEAD'], workDir).split(/\r?\n/);

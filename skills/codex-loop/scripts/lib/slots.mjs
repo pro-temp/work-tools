@@ -35,8 +35,8 @@ export function configuredMaxConcurrency() {
   let parsed;
   try {
     parsed = JSON.parse(raw.replace(/^\uFEFF/, ''));
-  } catch (err) {
-    throw new Error(`Invalid config ${path}: ${err.message}`);
+  } catch {
+    throw new Error(`Invalid config ${path}: Invalid JSON`);
   }
   if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
     throw new Error(`Invalid config ${path}: config must be an object`);

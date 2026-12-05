@@ -6,6 +6,12 @@ import { jsonCli, nonblank, readOptional, withFileLock, writeJson } from './revi
 
 export { configPath, DEFAULT_MAX_CONCURRENCY };
 export const defaultGate = Object.freeze({ enabled: true, threshold: 6, high_risk_floor: 3, assessor_model: 'flash' });
+const jevFields = ['assessor_provider', 'jev_model', 'jev_api_key', 'jev_endpoint', 'jev_timeout_sec', 'jev_long_context'];
+export const defaultJevModel = 'jev-1.14.0';
+export function jevKeySource(gate) {
+  if (nonblank(gate.jev_api_key)) return 'config';
+  return nonblank(process.env.TYPESAFE_API_KEY) ? 'env' : null;
+}
 const commonFields = ['enabled', 'display_name', 'adapter', 'model', 'effort', 'timeout_sec', 'extra_env', 'notes'];
 export const inRange = (value, max) => Number.isInteger(value) && value >= 0 && value <= max;
 const isRecord = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -26,9 +32,21 @@ function validateConfig(value) {
     check(Number.isInteger(value.max_concurrency) && value.max_concurrency >= 1, 'Invalid max_concurrency (integer >= 1)');
   }
   const gate = value.risk_gate;
-  fields(gate, Object.keys(defaultGate), 'risk_gate');
+  fields(gate, [...Object.keys(defaultGate), ...jevFields], 'risk_gate');
   check(typeof gate.enabled === 'boolean' && inRange(gate.threshold, 10) && inRange(gate.high_risk_floor, 4)
     && nonblank(gate.assessor_model), 'Invalid risk_gate (enabled, threshold 0–10, high_risk_floor 0–4, assessor_model)');
+  if ('assessor_provider' in gate) check(['subagent', 'typesafe'].includes(gate.assessor_provider), 'Invalid assessor_provider');
+  if ('jev_model' in gate) check(nonblank(gate.jev_model), 'Invalid jev_model');
+  if ('jev_api_key' in gate) check(gate.jev_api_key === null || nonblank(gate.jev_api_key), 'Invalid jev_api_key');
+  if ('jev_endpoint' in gate) {
+    const endpoint = gate.jev_endpoint;
+    check(nonblank(endpoint) && /^https?:\/\//i.test(endpoint) && URL.canParse(endpoint), 'Invalid jev_endpoint');
+    const url = new URL(endpoint);
+    check(url.protocol === 'https:' || ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname), 'Invalid jev_endpoint transport');
+  }
+  if ('jev_timeout_sec' in gate) check(Number.isInteger(gate.jev_timeout_sec) && gate.jev_timeout_sec > 0
+    && gate.jev_timeout_sec * 1000 <= 2147483647, 'Invalid jev_timeout_sec');
+  if ('jev_long_context' in gate) check(typeof gate.jev_long_context === 'boolean', 'Invalid jev_long_context');
   const group = value.third_party_reviewers;
   fields(group, ['default', 'reviewers'], 'third_party_reviewers');
   check(isRecord(group.reviewers), 'reviewers must be a record');
@@ -70,7 +88,8 @@ export function readConfig() {
       third_party_reviewers: parsed.third_party_reviewers,
     };
   } catch (error) {
-    throw new Error(`Invalid config ${path}: ${error.message}`);
+    // JSON.parse diagnostics can contain excerpts of a malformed credential.
+    throw new Error(`Invalid config ${path}: ${error instanceof SyntaxError ? 'Invalid JSON' : error.message}`);
   }
 }
 
@@ -84,14 +103,30 @@ function doctor(config) {
   const reviewers = Object.entries(config.third_party_reviewers.reviewers).map(([id, r]) => ({
     id, enabled: r.enabled, adapter: r.adapter, ...getAdapter(r.adapter).doctor(r, { configDir }),
   }));
+  const gate = config.risk_gate;
+  const provider = gate.assessor_provider ?? 'subagent';
+  const api_key_source = jevKeySource(gate);
+  const available = provider === 'subagent' || api_key_source !== null;
+  const reminders = ['核对审查者使用的只读工具权限。', '由本机预先配置凭据，doctor 不调用模型。MCP 连接由主控检查。'];
+  if (!available) reminders.push('Jev 缺少 API Key，评分将自动退回主控只读子代理。');
   return { ok: reviewers.every((r) => !r.enabled || r.available), configured: config.configured,
     max_concurrency: config.max_concurrency, reviewers,
-    reminders: ['核对审查者使用的只读工具权限。', '由本机预先配置凭据，doctor 不调用模型。MCP 连接由主控检查。'] };
+    assessor: { provider, model: provider === 'typesafe' ? gate.jev_model ?? defaultJevModel : gate.assessor_model,
+      api_key_source, configured: available, available, fallback: 'subagent' }, reminders };
 }
 
 export async function configAction(action, input) {
   if (action === 'doctor') return doctor(readConfig());
-  if (action === 'show') return readConfig();
+  if (action === 'show') {
+    const config = readConfig();
+    if (config.risk_gate.jev_api_key) config.risk_gate.jev_api_key = '[REDACTED]';
+    for (const reviewer of Object.values(config.third_party_reviewers.reviewers)) {
+      for (const key of Object.keys(reviewer.extra_env ?? {})) {
+        if (key.toUpperCase() === 'TYPESAFE_API_KEY') reviewer.extra_env[key] = '[REDACTED]';
+      }
+    }
+    return config;
+  }
   return withFileLock(configPath(), () => {
     const { configured, ...config } = readConfig();
     const group = config.third_party_reviewers;

@@ -9,11 +9,19 @@ param(
     [bool]$Enabled,
     [int]$Threshold,
     [int]$HighRiskFloor,
-    [string]$AssessorModel
+    [string]$AssessorModel,
+    [ValidateSet('subagent', 'typesafe')][string]$AssessorProvider,
+    [string]$JevModel,
+    [string]$JevEndpoint,
+    [int]$JevTimeoutSec,
+    [bool]$JevLongContext
 )
 $ErrorActionPreference = 'Stop'
 $gate = @{}
-foreach ($field in @{ Enabled = 'enabled'; Threshold = 'threshold'; HighRiskFloor = 'high_risk_floor'; AssessorModel = 'assessor_model' }.GetEnumerator()) {
+$fields = @{ Enabled = 'enabled'; Threshold = 'threshold'; HighRiskFloor = 'high_risk_floor'; AssessorModel = 'assessor_model'
+    AssessorProvider = 'assessor_provider'; JevModel = 'jev_model'; JevEndpoint = 'jev_endpoint'
+    JevTimeoutSec = 'jev_timeout_sec'; JevLongContext = 'jev_long_context' }
+foreach ($field in $fields.GetEnumerator()) {
     if ($PSBoundParameters.ContainsKey($field.Key)) { $gate[$field.Value] = $PSBoundParameters[$field.Key] }
 }
 $payload = @{ gate = $gate; reviewer = $(if ($Reviewer) { $Reviewer } else { $null }) }

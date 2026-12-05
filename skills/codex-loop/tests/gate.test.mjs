@@ -6,7 +6,179 @@ import test from 'node:test';
 import { configAction } from '../scripts/lib/config.mjs';
 import { gateAction, readGate } from '../scripts/lib/gate.mjs';
 import { computeSnapshot, volumeScore, workspaceFingerprint } from '../scripts/lib/review-snapshot.mjs';
-import { assessment, change, cli, pass, profilePatch, ready, repo, temporary } from './fixture.mjs';
+import { assessment, change, cli, jevResponse, mockJev, pass, profilePatch, ready, repo, temporary } from './fixture.mjs';
+
+async function jevGate(t, gate = {}) {
+  const f = repo(t);
+  const mock = await mockJev(t);
+  await configAction('set-reviewer', { reviewer: 'audit', settings: cli });
+  await configAction('set-gate', { gate: { assessor_provider: 'typesafe', jev_api_key: 'fixture-secret', jev_endpoint: mock.endpoint, ...gate } });
+  const checked = await f.action('check-config');
+  assert.doesNotMatch(JSON.stringify(checked) + readFileSync(join(f.runDir, 'gate-state.json')), /fixture-secret|jev_api_key|jev_endpoint|jev_timeout_sec/);
+  f.write('tracked', 'new line\n');
+  const { snapshot_id } = await f.action('snapshot');
+  const assess = (input = {}) => f.action('assess', { snapshotId: snapshot_id, task: '核对目标与验收', ...input });
+  return { ...f, mock, assess, snapshotId: snapshot_id };
+}
+
+test('Jev uses one typed request, commits discrete scores, and never re-assesses a locked gate', async t => {
+  const f = await jevGate(t, { jev_model: 'jev-latest' });
+  process.env.TYPESAFE_API_KEY = 'environment-secret';
+  const response = jevResponse(1, 0);
+  response.answers.scope.confidence = 0.8;
+  response.usage.private = 'fixture-secret';
+  f.mock.reply = (_req, res) => res.end(JSON.stringify(response));
+  const low = await f.assess();
+  assert.deepEqual([low.assessed, low.next_action, low.assessment.confidence, low.assessment.decision], [true, 'finalize', 'high', 'skip_low']);
+  const a = low.assessment.assessor;
+  assert.deepEqual([a.provider, a.model, a.response_model, a.fallback_reason], ['typesafe', 'jev-latest', response.model, null]);
+  assert.ok(a.latency_ms >= 0);
+  assert.deepEqual(a.usage, { input_tokens: 150, output_tokens: 12 });
+  assert.deepEqual(a.raw_confidence, { scope: 0.8, risk: 0.95, needs_caller_context: 0 });
+  assert.deepEqual(readGate(f.runDir).assessment, low.assessment);
+  const [{ body, method, headers }] = f.mock.requests;
+  assert.equal(method, 'POST');
+  assert.equal(headers.authorization, 'Bearer fixture-secret');
+  assert.equal(headers['content-type'], 'application/json');
+  assert.equal(headers['typesafe-danger-zone-long-context'], undefined);
+  assert.equal(body.model, 'jev-latest');
+  assert.equal(body.state.task, '核对目标与验收');
+  assert.equal(body.state.snapshot_id, f.snapshotId);
+  assert.match(body.state.diff, /\+new line/);
+  assert.match(body.state.diff_stat, /tracked/);
+  assert.deepEqual(body.state.volume_metrics, { lines: 2, files: 1, volume: 0 });
+  assert.deepEqual(Object.keys(body.questions.scope.criteria), ['0', '1', '2', '3']);
+  assert.deepEqual(Object.keys(body.questions.risk.criteria), ['0', '1', '2', '3', '4']);
+  assert.equal((await f.action('finalize')).ok, true);
+  await configAction('set-gate', { gate: { jev_long_context: true, jev_api_key: null } });
+  await f.action('check-config');
+  const high = jevResponse(3, 3);
+  high.answers.touches_money_or_inventory.noul = 1;
+  f.mock.reply = (_req, res) => res.end(JSON.stringify(high));
+  const triggered = await f.assess();
+  assert.equal(triggered.next_action, 'run_review');
+  assert.ok(triggered.assessment.watch_points.includes('金额或库存'));
+  assert.equal(f.mock.requests[1].headers['typesafe-danger-zone-long-context'], 'true');
+  assert.equal(f.mock.requests[1].headers.authorization, 'Bearer environment-secret');
+  const locked = readGate(f.runDir);
+  assert.equal(locked.gate_locked, true);
+  assert.deepEqual(await f.assess(), { ok: true, assessed: false, next_action: 'already_locked', snapshot_id: f.snapshotId, reason: 'gate_locked' });
+  assert.deepEqual(readGate(f.runDir), locked);
+  assert.equal(f.mock.requests.length, 2);
+  assert.doesNotMatch(JSON.stringify(locked), /fixture-secret|environment-secret/);
+  await f.action('record-review', { snapshotId: f.snapshotId, review: pass });
+  await assert.rejects(f.assess(), /already finalized/);
+});
+
+test('preflight rejects stale or tampered snapshots and routes local fallbacks without sending or writing', async t => {
+  const f = await jevGate(t, { assessor_provider: 'subagent' });
+  const retry = async (reason, input) => {
+    const before = readGate(f.runDir);
+    assert.deepEqual(await f.assess(input), { ok: true, assessed: false, next_action: 'run_subagent',
+      snapshot_id: input?.snapshotId ?? f.snapshotId, fallback_reason: reason });
+    assert.deepEqual(readGate(f.runDir), before);
+  };
+  await assert.rejects(f.assess({ snapshotId: '' }), /Missing or stale/);
+  await assert.rejects(f.assess({ snapshotId: 'other' }), /stale/);
+  await retry('provider_not_enabled');
+  await configAction('set-gate', { gate: { assessor_provider: 'typesafe', jev_api_key: null } });
+  await f.action('check-config');
+  await retry('missing_api_key');
+  process.env.TYPESAFE_API_KEY = 'test-credential';
+  await retry('context_budget_exceeded', { task: '验'.repeat(11000) });
+  await assert.rejects(f.assess({ task: '' }), /Task/);
+  f.write('existing', 'untracked');
+  await f.action('capture-baseline');
+  const warned = await f.action('snapshot');
+  assert.ok(warned.attribution_warnings.length);
+  await retry('attribution_warnings', { snapshotId: warned.snapshot_id });
+  writeFileSync(join(f.runDir, 'final-diff.patch'), 'tampered');
+  await assert.rejects(f.assess({ snapshotId: warned.snapshot_id }), /final-diff.patch/);
+  await f.action('close-by-user', { reason: 'explicit acceptance' });
+  await assert.rejects(f.assess({ snapshotId: warned.snapshot_id }), /already finalized/);
+  assert.equal(f.mock.requests.length, 0);
+});
+
+test('Jev strips Git binary bodies, preserves adjacent text diffs, and defers opaque binaries', async t => {
+  const f = await jevGate(t, { jev_long_context: true });
+  f.write('asset.png', Buffer.from([0, 1, 0, 255]));
+  const snap = await f.action('snapshot');
+  assert.equal((await f.assess({ snapshotId: snap.snapshot_id, task: 'x'.repeat(35000) })).assessed, true);
+  const { diff } = f.mock.requests[0].body.state;
+  assert.match(diff, /asset\.png/);
+  assert.match(diff, /二进制文件内容已省略/);
+  assert.match(diff, /\+new line/);
+  assert.doesNotMatch(diff, /literal \d|GIT binary patch/);
+  assert.equal((await f.assess({ snapshotId: snap.snapshot_id, task: 'x'.repeat(262000) })).fallback_reason, 'context_budget_exceeded');
+  f.write('change.bin', Buffer.from([0, 2]));
+  const opaque = await f.action('snapshot');
+  assert.equal((await f.assess({ snapshotId: opaque.snapshot_id })).fallback_reason, 'binary_context_required');
+  assert.equal(f.mock.requests.length, 1);
+});
+
+test('Jev errors and uncertain answers defer exactly once without modifying the ledger', async t => {
+  const f = await jevGate(t, { jev_timeout_sec: 1 });
+  let requests = 0;
+  const before = readGate(f.runDir);
+  const check = async reason => {
+    assert.deepEqual(await f.assess(), { ok: true, assessed: false, next_action: 'run_subagent', snapshot_id: f.snapshotId, fallback_reason: reason });
+    assert.deepEqual(readGate(f.runDir), before);
+    assert.equal(f.mock.requests.length, ++requests);
+  };
+  for (const [code, reason] of [[401, 'auth_error'], [429, 'rate_limited'], [500, 'http_error']]) {
+    f.mock.reply = (_req, res) => { res.writeHead(code); res.end('fixture-secret'); };
+    await check(reason);
+  }
+  f.mock.reply = req => req.socket.destroy();
+  await check('network_error');
+  f.mock.reply = (_req, res) => { res.writeHead(200); res.write('{'); };
+  await check('timeout');
+  f.mock.reply = (_req, res) => res.end('<html>');
+  await check('invalid_response');
+  for (const [reason, setup] of [
+    ['invalid_response', a => { delete a.touches_auth_or_permission; }],
+    ['invalid_response', a => { a.scope.type = 'score'; }],
+    ['invalid_response', a => { a.scope.choice = 0; }],
+    ['invalid_response', a => { a.touches_money_or_inventory.noul = 1.01; }],
+    ['invalid_response', a => { a.risk.confidence = null; }],
+    ['invalid_response', a => { delete a.risk.probabilities[4]; }],
+    ['invalid_response', a => { a.risk.probabilities[3] = -0.2; }],
+    ['invalid_response', a => { a.risk.probabilities[3] = 0.5; }],
+    ['needs_caller_context', a => { a.needs_caller_context.noul = 0.6; }],
+    ['low_confidence_borderline', a => { a.scope.confidence = 0.549; }],
+    ['high_risk_probability_mass', a => { a.risk.probabilities = { 0: 0.1, 1: 0.1, 2: 0.45, 3: 0.2, 4: 0.15 }; }],
+    ['needs_high_risk_path_evidence', a => { a.risk = jevResponse(0, 3).answers.risk; }],
+  ]) {
+    const result = jevResponse(0, 2);
+    setup(result.answers);
+    f.mock.reply = (_req, res) => res.end(JSON.stringify(result));
+    await check(reason);
+  }
+  const medium = jevResponse(0, 2);
+  medium.answers.scope.confidence = 0.55;
+  medium.answers.risk.probabilities = { 0: 0.002, 1: 0.123, 2: 0.752, 3: 0.123, 4: 0.002 }; // 5-bucket decimal rounding (sum 1.002)
+  f.mock.reply = (_req, res) => res.end(JSON.stringify(medium));
+  assert.equal((await f.assess()).assessment.confidence, 'medium');
+  f.write('tracked', 'edited after snapshot');
+  assert.equal((await f.action('finalize')).ok, false);
+});
+
+test('assess releases the lock during HTTP and discards results after concurrent edits', async t => {
+  const f = await jevGate(t);
+  const inFlight = Promise.withResolvers();
+  f.mock.reply = (_req, res) => inFlight.resolve(res);
+  const pending = f.assess();
+  const response = await inFlight.promise;
+  const assessor = { provider: 'subagent', model: 'flash', latency_ms: 4200, fallback_reason: 'needs_caller_context' };
+  await f.action('record-score', { snapshotId: f.snapshotId, assessment: { ...assessment, assessor: { ...assessor, jev_api_key: 'omitted' } } });
+  response.end(JSON.stringify(jevResponse()));
+  await assert.rejects(pending, /Gate changed/);
+  assert.deepEqual(readGate(f.runDir).assessment.assessor, assessor);
+  for (const invalid of [null, { provider: 'other' }, { ...assessor, latency_ms: -1 }, { ...assessor, usage: { input_tokens: 'secret' } },
+    { ...assessor, raw_confidence: { scope: 2 } }]) {
+    await assert.rejects(f.action('record-score', { snapshotId: f.snapshotId, assessment: { ...assessment, assessor: invalid } }), /Invalid assessor/);
+  }
+});
 
 test('unconfigured / disabled needs neither a Git root nor an assessor or executable', async (t) => {
   const root = temporary(t);
@@ -70,7 +242,7 @@ test('a shared multi-worktree ledger retains its batch through scoring, review a
   assert.equal(state().batch_id, batchId);
 
   const before = readFileSync(join(f.runDir, 'gate-state.json'), 'utf8');
-  for (const action of ['check-config', 'capture-baseline', 'snapshot', 'record-score', 'record-review', 'close-by-user', 'finalize']) {
+  for (const action of ['check-config', 'capture-baseline', 'snapshot', 'assess', 'record-score', 'record-review', 'close-by-user', 'finalize']) {
     await assert.rejects(f.action(action, { batchId: 'batch-a' }), /BatchId conflict.*batch-A.*batch-a/);
   }
   assert.equal(readFileSync(join(f.runDir, 'gate-state.json'), 'utf8'), before);

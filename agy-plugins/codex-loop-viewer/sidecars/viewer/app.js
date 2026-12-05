@@ -847,6 +847,23 @@
     return visible ? `<div class="review-timing" title="${details.join(' · ')}">${visible}</div>` : '';
   }
 
+  const assessorReasons = new Map(Object.entries({
+    provider_not_enabled: '未启用 Jev', missing_api_key: '缺少密钥', attribution_warnings: '改动归属待核实',
+    binary_context_required: '二进制改动待核实', context_budget_exceeded: '超出上下文', timeout: '请求超时',
+    auth_error: '认证失败', rate_limited: '请求限流', http_error: '接口错误', network_error: '网络故障',
+    invalid_response: '响应无效', needs_caller_context: '缺调用方上下文', low_confidence_borderline: '临界评分置信度低',
+    high_risk_probability_mass: '高风险档概率分歧', needs_high_risk_path_evidence: '缺高风险路径证据',
+  }));
+
+  function assessorLabel(a) {
+    if (!a) return '';
+    const model = a.response_model || a.model;
+    const parts = ['评分：' + (a.provider === 'typesafe' ? 'Jev' : '子代理') + (model ? ' (' + model + ')' : '')];
+    if (a.latency_ms !== null) parts.push(a.latency_ms < 1000 ? a.latency_ms + 'ms' : (a.latency_ms / 1000).toFixed(1) + 's');
+    if (a.fallback_reason) parts.push('回退：' + (assessorReasons.get(a.fallback_reason) ?? a.fallback_reason));
+    return '<span class="gate-assessor">' + esc(parts.join(' · ')) + '</span>';
+  }
+
   function renderGate(run) {
     const g = run.gate;
     if (!g) return '';
@@ -871,7 +888,7 @@
     return `<details class="block gate-detail" data-key="${esc(key)}"${openAttr(key, ['blocked', 'inconclusive', 'needs_user'].includes(g.final_status))}>
       <summary><span class="summary-label">${title}${g.reviewer?.display_name ? ` · ${esc(g.reviewer.display_name)}` : ''}</span>${g.review_in_progress ? liveReviewTiming(latestReview) : ''}${summaryModelBadge ? `<span class="summary-meta">${summaryModelBadge}</span>` : ''}</summary>
       <div class="handoff-body">
-        ${scores ? `<div class="gate-scores">${scores}</div>` : ''}
+        ${scores ? `<div class="gate-scores">${scores}${assessorLabel(g.assessor)}</div>` : ''}
         ${g.snapshot_id ? `<div class="gate-snapshot">snapshot_id <code>${esc(g.snapshot_id)}</code></div>` : ''}
         ${showTopReason ? `<div class="gate-summary-text">${esc(g.final_reason)}</div>` : ''}
         ${g.third_party_reviews.map((r) => {

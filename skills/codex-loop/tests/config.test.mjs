@@ -5,7 +5,48 @@ import test from 'node:test';
 import { configAction, configPath, DEFAULT_MAX_CONCURRENCY, defaultGate, readConfig, selectedReviewer } from '../scripts/lib/config.mjs';
 import { gateAction } from '../scripts/lib/gate.mjs';
 import { readDshPatches } from '../scripts/lib/adapters/dsh-headless.mjs';
-import { cli, profilePatch, temporary } from './fixture.mjs';
+import { cli, mockJev, profilePatch, temporary } from './fixture.mjs';
+
+test('Jev is opt-in, validated on disk, redacted in show and diagnosed offline', async t => {
+  temporary(t);
+  const mock = await mockJev(t);
+  const set = gate => configAction('set-gate', { gate });
+  await set({});
+  assert.deepEqual(JSON.parse(readFileSync(configPath())).risk_gate, defaultGate);
+  for (const gate of [{ assessor_provider: null }, { assessor_provider: 'jev' }, { jev_model: ' ' },
+    { jev_api_key: '' }, { jev_api_key: 42 }, { jev_endpoint: '' }, { jev_endpoint: 'http://example.test' },
+    { jev_endpoint: 'file:///localhost' }, { jev_endpoint: 'http://localhost.example.test' },
+    { jev_timeout_sec: 0 }, { jev_timeout_sec: 1.2 }, { jev_timeout_sec: 2147484 }, { jev_long_context: 'true' }]) {
+    await assert.rejects(set(gate), /Invalid/);
+  }
+  for (const endpoint of ['https://example.test', 'http://localhost:8080', 'http://[::1]:8000', mock.endpoint]) {
+    await set({ jev_endpoint: endpoint });
+  }
+  await set({ assessor_provider: 'typesafe', jev_timeout_sec: 2147483, jev_api_key: null });
+  const missing = await configAction('doctor', {});
+  assert.equal(missing.ok, true);
+  assert.deepEqual(missing.assessor, { provider: 'typesafe', model: 'jev-1.14.0', api_key_source: null,
+    configured: false, available: false, fallback: 'subagent' });
+  assert.match(missing.reminders.join(' '), /退回.*子代理/);
+  process.env.TYPESAFE_API_KEY = 'from-environment';
+  assert.equal((await configAction('doctor', {})).assessor.api_key_source, 'env');
+  await set({ jev_model: 'jev-latest', jev_long_context: true, jev_api_key: 'from-config' });
+  await configAction('set-reviewer', { reviewer: 'a', settings: { ...cli, extra_env: { TYPESAFE_API_KEY: 'from-reviewer' } } });
+  await set({ threshold: 7 });
+  const show = await configAction('show', {});
+  const doctor = await configAction('doctor', {});
+  assert.equal(show.risk_gate.jev_api_key, '[REDACTED]');
+  assert.equal(doctor.assessor.api_key_source, 'config');
+  assert.equal(doctor.assessor.available, true);
+  assert.equal(doctor.assessor.model, 'jev-latest');
+  assert.doesNotMatch(JSON.stringify({ show, doctor }), /from-(config|environment|reviewer)/);
+  assert.equal(readConfig().risk_gate.jev_api_key, 'from-config');
+  assert.equal(mock.requests.length, 0);
+  writeFileSync(configPath(), '{"risk_gate":{"jev_api_key":fixture-secret}}');
+  for (const action of ['show', 'doctor']) {
+    await assert.rejects(configAction(action, {}), { message: `Invalid config ${configPath()}: Invalid JSON` });
+  }
+});
 
 test('absent config, atomic edits, default selection, enable/disable, remove and clear', async (t) => {
   temporary(t);

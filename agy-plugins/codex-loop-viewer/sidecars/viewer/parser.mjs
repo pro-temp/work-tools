@@ -629,8 +629,16 @@ function gateSummary(manifest, detailed = false) {
     reviewer,
   };
   if (!detailed) return summary;
+  const a = state.assessment?.assessor;
   return {
     ...summary,
+    assessor: ['subagent', 'typesafe'].includes(a?.provider) ? {
+      provider: a.provider,
+      model: typeof a.model === 'string' ? a.model : null,
+      response_model: typeof a.response_model === 'string' ? a.response_model : null,
+      latency_ms: Number.isSafeInteger(a.latency_ms) && a.latency_ms >= 0 ? a.latency_ms : null,
+      fallback_reason: typeof a.fallback_reason === 'string' ? a.fallback_reason : null,
+    } : null,
     final_reason: state.final_reason,
     third_party_reviews: state.third_party_reviews.map((r) => {
       const adapter = r.adapter ?? (reviewer && reviewer.id === r.reviewer ? reviewer.adapter : undefined);

@@ -8,6 +8,22 @@ import dsh from '../scripts/lib/adapters/dsh-headless.mjs';
 import { runThirdParty } from '../scripts/lib/third-party-runner.mjs';
 import { assessment, change, cli, pass, profilePatch, ready } from './fixture.mjs';
 
+test('CLI reviewer receives only its explicitly configured TypeSafe credential', async t => {
+  const f = await ready(t);
+  process.env.TYPESAFE_API_KEY = 'parent-only';
+  const script = join(f.root, 'reviewer.mjs');
+  writeFileSync(script, "const ok = process.env.TYPESAFE_API_KEY === process.argv[2]; console.log(ok ? 'VERDICT: PASS' : 'VERDICT: INCONCLUSIVE');");
+  const settings = { ...cli, args_template: [script] };
+  await configAction('set-reviewer', { reviewer: 'audit', settings });
+  assert.equal((await runThirdParty(f)).verdict, 'pass');
+  settings.args_template.push('reviewer-only');
+  settings.extra_env = { TYPESAFE_API_KEY: 'reviewer-only' };
+  await configAction('set-reviewer', { reviewer: 'audit', settings });
+  assert.equal((await runThirdParty(f)).verdict, 'pass');
+  assert.equal(process.env.TYPESAFE_API_KEY, 'parent-only');
+  assert.doesNotMatch(JSON.stringify(readGate(f.runDir)), /parent-only|reviewer-only/);
+});
+
 function mockDsh(dir, source) {
   mkdirSync(dir, { recursive: true });
   const script = join(dir, 'mock.mjs');
