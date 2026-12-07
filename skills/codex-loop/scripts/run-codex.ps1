@@ -69,7 +69,7 @@ if ([string]::IsNullOrEmpty($Prompt) -and [string]::IsNullOrEmpty($PromptFile)) 
 }
 
 $sourcePromptFile = $null
-$promptText = if (-not [string]::IsNullOrEmpty($PromptFile)) {
+$briefText = if (-not [string]::IsNullOrEmpty($PromptFile)) {
     $sourcePromptFile = (Resolve-Path -LiteralPath $PromptFile).Path
     [System.IO.File]::ReadAllText($sourcePromptFile, $utf8NoBom)
 } else {
@@ -339,7 +339,7 @@ function Update-RunIndex($Obj, [bool]$IsFinal = $false) {
         } elseif ($existing -and $existing.title) {
             $existing.title
         } else {
-            Get-PromptTitle $promptText
+            Get-PromptTitle $briefText
         }
 
         $entry = [ordered]@{
@@ -410,7 +410,6 @@ try {
     $attemptUuid = [Guid]::NewGuid().ToString('N')
     $turnTag = "$turnPrefix-$(Get-Date -Format 'HHmmss-fff')-$($attemptUuid.Substring(0, 8))"
     $promptOutFile = Join-Path $RunDir "$turnTag.prompt.txt"
-    [System.IO.File]::WriteAllText($promptOutFile, $promptText, $utf8NoBom)
     $eventsFile = Join-Path $RunDir "$turnTag.events.jsonl"
     $handoffFile = Join-Path $RunDir "$turnTag.handoff.json"
     $stderrFile = Join-Path $RunDir "$turnTag.stderr.txt"
@@ -633,7 +632,7 @@ function Exit-PreflightFailure([string]$ErrorKind, [string]$Message) {
 
 function Register-DesktopThread {
     try {
-        $initialPrompt = if (-not $isResume) { $promptText }
+        $initialPrompt = if (-not $isResume) { $briefText }
         $entry = & (Join-Path $PSScriptRoot 'add-sidebar-thread.ps1') -Launch $launch -WorkDir $resolvedWorkDir `
             -SessionId $status.session_id -InitialPrompt $initialPrompt -KeepSection:$status.sidebar_registered
         if ($null -eq $entry) {
@@ -651,8 +650,6 @@ function Register-DesktopThread {
     return $true
 }
 
-$launch = Resolve-CodexLaunch
-$cliVersion = Get-CodexCliVersion $launch
 $attemptId = "$turnPrefix-$attemptUuid"
 
 function Resolve-NodeLaunch {
@@ -878,8 +875,8 @@ $status = [ordered]@{
     native_session       = $null
     runner_pid           = $PID
     cli_pid              = $null
-    cli_path             = $launch.FilePath
-    cli_version          = $cliVersion
+    cli_path             = $null
+    cli_version          = $null
     started_at           = (Get-Date).ToString('o')
     finished_at          = $null
     work_dir             = $resolvedWorkDir
@@ -908,6 +905,27 @@ $status = [ordered]@{
 
 if ($bootStatus.viewer_pill) { $status.viewer_pill = $bootStatus.viewer_pill }
 $threadStarted = $false
+$rubricFile = Join-Path $skillRoot 'references\review-rubric.md'
+try {
+    $rubric = [IO.File]::ReadAllText($rubricFile, $utf8NoBom)
+    $markers = [regex]::Matches($rubric, '<!-- codex-loop:evidence-gate:(start|end) -->')
+    $order = ($markers | ForEach-Object { $_.Groups[1].Value }) -join ', '
+    if ($order -cne 'start, end') {
+        throw "Expected evidence-gate markers [start, end], found [$order]."
+    }
+    $offset = $markers[0].Index + $markers[0].Length
+    $reportGate = $rubric.Substring($offset, $markers[1].Index - $offset).Trim()
+    if (-not $reportGate) { throw 'Empty evidence-gate paragraph.' }
+} catch {
+    Exit-PreflightFailure 'runner_error' "Cannot build prompt from ${rubricFile}: $($_.Exception.Message)"
+}
+$promptText = $briefText
+if (-not $briefText.Contains($reportGate)) { $promptText += "`n`n$reportGate" }
+[IO.File]::WriteAllText($promptOutFile, $promptText, $utf8NoBom)
+
+$launch = Resolve-CodexLaunch
+$status.cli_path = $launch.FilePath
+$status.cli_version = Get-CodexCliVersion $launch
 $rolloutFile = $null
 $initialNativeSession = $null
 $prevStatus = $null
@@ -1060,7 +1078,7 @@ $slotAcquireRes = Invoke-SlotsCommand $nodeExe 'acquire' @{
     engine            = $Engine
     task_kind         = $TaskKind
     mode              = $Mode
-    title             = if ($status.sidebar_title) { $status.sidebar_title } else { Get-PromptTitle $promptText }
+    title             = if ($status.sidebar_title) { $status.sidebar_title } else { Get-PromptTitle $briefText }
     run_dir           = $RunDir
     work_dir          = $resolvedWorkDir
     worktree_path     = $slotWorktreePath
@@ -1136,7 +1154,7 @@ try {
             initial_native_session  = $initialNativeSession
             cli_path                = $launch.FilePath
             cli_prefix_args         = @($launch.PrefixArgs)
-            cli_version             = $cliVersion
+            cli_version             = $status.cli_version
             codex_home              = $codexHome
             schema_file             = $schemaFile
             work_dir                = $resolvedWorkDir

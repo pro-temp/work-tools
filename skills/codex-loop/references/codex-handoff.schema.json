@@ -96,14 +96,14 @@
     },
     "design_concerns": {
       "type": "array",
-      "description": "Evidence-backed design flaws, mismatched assumptions, review findings (prefix issue with [BLOCKING] or [ADVISORY] during review; classify out-of-contract legacy-compat or frontend-for-backend-validation suggestions as [ADVISORY] rather than [BLOCKING], while keeping regressions against existing active contracts as [BLOCKING]), non-blocking plan tradeoffs, or better alternatives noticed in the codebase. Leave empty [] if none; never pad with hypothetical disclaimers.",
+      "description": "Findings that affect acceptance, plan choice or delivery. Prefix review issues with [BLOCKING] or [ADVISORY]. Omit hypothetical caveats and unsupported coincidences. Use [] if none.",
       "items": {
         "type": "object",
         "additionalProperties": false,
         "required": ["issue", "evidence", "suggestion"],
         "properties": {
           "issue": { "type": "string" },
-          "evidence": { "type": "string", "description": "Concrete file:line, caller, or contract proving the concern" },
+          "evidence": { "type": "string", "description": "file:line, supported path and its impact or tradeoff" },
           "suggestion": { "type": "string" }
         }
       }

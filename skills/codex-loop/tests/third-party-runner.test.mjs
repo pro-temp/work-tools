@@ -1,12 +1,24 @@
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
+import { pathToFileURL } from 'node:url';
 import { configAction } from '../scripts/lib/config.mjs';
 import { readGate } from '../scripts/lib/gate.mjs';
 import dsh from '../scripts/lib/adapters/dsh-headless.mjs';
 import { runThirdParty } from '../scripts/lib/third-party-runner.mjs';
 import { assessment, change, cli, pass, profilePatch, ready } from './fixture.mjs';
+
+const rubric = readFileSync(new URL('../references/review-rubric.md', import.meta.url), 'utf8');
+const reportGate = /<!-- codex-loop:evidence-gate:start -->([\s\S]*?)<!-- codex-loop:evidence-gate:end -->/.exec(rubric)[1].trim();
+
+function assertReviewPrompt(prompt, patch) {
+  assert.equal(prompt.split(reportGate).length, 2);
+  assert.match(prompt, /输出格式二选一，不要混用/);
+  assert.match(prompt, /不要在 JSON 前后附加说明或 VERDICT: 行/);
+  assert.match(prompt, /纯文本格式[\s\S]*VERDICT: PASS、VERDICT: CHANGES_REQUESTED 或 VERDICT: INCONCLUSIVE/);
+  assert.ok(prompt.endsWith('最终净 diff\n' + patch));
+}
 
 test('CLI reviewer receives only its explicitly configured TypeSafe credential', async t => {
   const f = await ready(t);
@@ -213,6 +225,7 @@ for (const mode of ['stdin', 'arg_inline', 'arg_file']) {
       const text = mode === 'arg_inline' ? rest[0] : readFileSync(mode === 'stdin' ? 0 : rest[0], 'utf8');
       assert.equal(process.cwd(), work);
       assert.match(text, /独立只读源码静态审查/);
+      assert.equal(text.split(${JSON.stringify(reportGate)}).length, 2);
       assert.doesNotMatch(text, /pwsh|Get-ChildItem|Select-String/);
       assert.ok(text.includes(readFileSync(diff, 'utf8')) && text.includes('literal {workdir} & "unicode 空格"'));
       assert.equal(rest.length, mode === 'stdin' ? 0 : 1);
@@ -284,8 +297,7 @@ test('a same-snapshot retry after process_error receives the full initial review
   assert.ok(invocation().prompt.includes(dsh.promptHint()));
   writeFileSync(homeFile, '- id: agent-default-model\n  config: {model: second#route}\n');
   const initialPrompt = invocation().prompt;
-  assert.match(initialPrompt, /输出格式二选一，不要混用/);
-  assert.match(initialPrompt, /不要在 JSON 前后附加说明或 VERDICT: 行/);
+  assertReviewPrompt(initialPrompt, readFileSync(join(f.runDir, 'final-diff.patch'), 'utf8'));
   settings.extra_env.MOCK_EXIT = '0';
   await configAction('set-reviewer', { reviewer: 'audit', settings });
   const retry = await runThirdParty(f);
@@ -301,7 +313,34 @@ test('a same-snapshot retry after process_error receives the full initial review
   }
   assert.equal(invocation().prompt, initialPrompt);
   assert.doesNotMatch(initialPrompt, /申诉复核|上轮发现|上轮阻断项/);
-  assert.ok(initialPrompt.endsWith('最终净 diff\n' + readFileSync(join(f.runDir, 'final-diff.patch'), 'utf8')));
+});
+
+test('a missing or malformed report gate leaves the independent review ledger intact', async t => {
+  const f = await ready(t);
+  const installed = join(f.root, 'installed');
+  const lib = join(installed, 'scripts/lib');
+  cpSync(new URL('../scripts/lib/', import.meta.url), lib, { recursive: true });
+  const { runThirdParty: runInstalled } = await import(pathToFileURL(join(lib, 'third-party-runner.mjs')));
+  const file = join(installed, 'references/review-rubric.md');
+  mkdirSync(dirname(file));
+  const before = readGate(f.runDir);
+  const start = '<!-- codex-loop:evidence-gate:start -->';
+  const end = '<!-- codex-loop:evidence-gate:end -->';
+  for (const [content, reason] of [
+    [null, /ENOENT/],
+    [end, /found \[end\]/],
+    [start + start + end, /found \[start, start, end\]/],
+    [end + start, /found \[end, start\]/],
+    [start + '\r\n \t' + end, /empty/i],
+  ]) {
+    if (content !== null) writeFileSync(file, content);
+    await assert.rejects(runInstalled(f), error => {
+      assert.ok(error.message.includes(file), error.message);
+      assert.match(error.message, reason);
+      return true;
+    });
+    assert.deepEqual(readGate(f.runDir), before);
+  }
 });
 
 test('MCP handoff pins snapshot and fingerprint; no parallel handoff or stale receipt', async (t) => {
@@ -318,7 +357,8 @@ test('MCP handoff pins snapshot and fingerprint; no parallel handoff or stale re
   assert.equal(state.pending_external.started_at, startedAt);
   assert.equal(handoff.adapter_handled_by_coordinator, true);
   assert.equal(handoff.tool_name, 'readonly');
-  assert.match(handoff.prompt, /最终净 diff/);
+  assertReviewPrompt(handoff.prompt, original.toString('utf8'));
+  assert.doesNotMatch(handoff.prompt, /上轮|复审|申诉/);
   assert.ok(handoff.prompt.includes(f.workDir));
   assert.ok(handoff.prompt.includes(readFileSync(join(f.runDir, 'diff-stat.txt'), 'utf8').trimEnd()));
   assert.match(handoff.prompt, /同一步并行批量读取/);
@@ -341,7 +381,7 @@ test('MCP handoff pins snapshot and fingerprint; no parallel handoff or stale re
   assert.match(second.prompt, /本轮快照与上轮完全相同（未改代码，属申诉复核）/);
   assert.match(second.prompt, /优先逐项复核阻断项[\s\S]+blocking\n[^\n]*write regression[\s\S]+advisory\n[^\n]*naming/);
   assert.ok(second.prompt.includes(appeal));
-  assert.ok(second.prompt.endsWith('最终净 diff\n' + original.toString('utf8')));
+  assertReviewPrompt(second.prompt, original.toString('utf8'));
   f.write('tracked', 'touched by MCP\n');
   assert.equal((await f.action('record-review', { snapshotId: f.snapshotId, review: pass })).error_kind, 'workspace_tampered');
   await assert.rejects(runThirdParty(f), /Two review rounds/);

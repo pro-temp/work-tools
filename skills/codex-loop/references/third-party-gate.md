@@ -104,20 +104,11 @@ $a.assessor = @{ provider = 'subagent'; model = $actualModel; latency_ms = [int6
 ./gate-codex-loop.ps1 -Action record-review -RunDir $run -SnapshotId $s.snapshot_id -ReviewJson $text
 ```
 
-独立审查**仅做只读源码静态核验，不运行测试、构建或验证脚本**；送审材料保持中性（仅验收目标、净 diff、源码与已有实测结论），不灌输主控或 Codex 倾向。中性送审模板：
+CLI、MCP 与 DSH 的送审提示由 [third-party-runner.mjs](../scripts/lib/third-party-runner.mjs) 统一组装，读取 [review-rubric.md](review-rubric.md) 第 1 节的报告门槛。首审只提供中性目标与验收材料，独审者只做源码静态核验。复审另附上轮发现、快照差异或申诉事实。
 
-```text
-请独立只读静态审查快照 <snapshot_id>。目标 <目标及验收>。净 diff <内容>。仅对照现行源码、真实调用方与已有实测结论核验，不要运行测试脚本、构建或验证命令。
-每条发现给出位置、可达操作、错误后果、修法与验证办法。实证违反现行契约标 blocking，风格、微优化或契约外扩边界建议标 advisory。
-输出格式二选一，不要混用。优先仅输出纯 JSON：{"verdict":"PASS|CHANGES_REQUESTED|INCONCLUSIVE","summary":"结论","findings":[{"severity":"blocking|advisory","issue":"问题","evidence":"证据","suggestion":"建议"}]}，JSON 前后勿附加说明或 VERDICT: 行。
-若选纯文本格式，单列 VERDICT: PASS、VERDICT: CHANGES_REQUESTED 或 VERDICT: INCONCLUSIVE 一行，每条发现单行以 [BLOCKING] 或 [ADVISORY] 开头。
-PASS 须无阻断，CHANGES_REQUESTED 须有阻断，证据不足说明缺口。禁止运行测试或修改工作区。
-```
-
-1. **主控零信任复核第三方发现（绝不盲从，也绝不敷衍）**：逐条打开源码核对每个 `[BLOCKING]` 的调用路径、契约与复现。
-   - **阻断成立（含“部分修复 + 部分申诉”的混合情形）**：先由实施方修复并实跑验收，**重新 `snapshot` 更新 `$s`**（代码有变，原 PASS 即失效，旧快照不可再用），再在同一次复审中用**最新当前快照**与 `-Appeal` 逐项写明哪些已修复、哪些附源码反证请求撤回。
-   - **全部阻断均不成立且工作区未改动**：保留原回执，在 `-Appeal` 中逐项列出 `file:line`、源码反证与复验办法，沿用**原当前快照**请独审者重新裁定。
-   - **扩边界防御建议**：纯建议不拦截；若被独审者误标 `[BLOCKING]`，按上述规则连同当前快照反证申诉，或归入业务边界取舍交用户裁决，严禁默认扩边界或写入 `AGENTS.md`。
+1. **逐条核验与申诉。** 主控按 [review-rubric.md](review-rubric.md) 判断发现是否有业务价值。单条建议缺证据可滤去，整次独审无法就快照得出结论才记 `INCONCLUSIVE` 并说明所缺事实。
+   - 已入账的 `[BLOCKING]` 全部不成立时，必须保留原回执，在未改代码的当前快照用 `-Appeal` 逐条给出源码位置、反证与复验办法，请独审者裁定。主控不得私改 PASS。
+   - 阻断成立或真假混合时，先修复成立项并实跑验收，再重新 `snapshot` 更新 `$s`。用新快照复审，在同一次 `-Appeal` 中说明已修项及其余项的反证。
 2. **复审与防篡改规则**：每单独审最多 **2 轮**（申诉、超时、格式错误均占 1 轮）；禁止把旧回执贴到新快照。工作区指纹校验发现审查期间现场被改写时记 `workspace_tampered`，保留日志与现场，立即停下交用户决定。
 3. **交付前强制 `finalize`**：
 
@@ -128,7 +119,7 @@ PASS 须无阻断，CHANGES_REQUESTED 须有阻断，证据不足说明缺口。
 ./gate-codex-loop.ps1 -Action finalize -RunDir $run -WorkDir $work
 ```
 
-`finalize` 核对当前工作区，仅放行 `skipped_unconfigured`、最新 `skipped_low`、最新无未决阻断的 `passed`，或用户明确批准的 `closed_by_user`。证据不足、边界争议、篡改、故障或 2 轮后仍阻断时，出示下方裁决卡由用户拍板；仅获用户明确接受风险后才记录豁免并重新 `finalize`：
+`finalize` 核对当前工作区，仅放行 `skipped_unconfigured`、最新 `skipped_low`、最新无未决阻断的 `passed`，或用户明确批准的 `closed_by_user`。评分需用户裁定、整次独审无结论、规程第 3 档的取舍、现场篡改、故障或两轮后仍阻断时，出示下方裁决卡。仅获用户明确接受风险后才记录豁免并重新 `finalize`。
 
 ```powershell
 ./gate-codex-loop.ps1 -Action close-by-user -RunDir $run -WorkDir $work -Reason $userDecision

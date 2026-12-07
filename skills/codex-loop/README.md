@@ -12,8 +12,8 @@
 
 | 模式 | `-TaskKind` | 目标项目权限 | 适用场景 | 验收方式 |
 | :--- | :--- | :--- | :--- | :--- |
-| **实现闭环（默认）** | `implement` | 默认 `yolo`（可按需切 `auto`/`workspace`/`readonly`） | 接口清晰、成块的后端、算法、数据处理、复杂 Bug 根因排查 | 主控核对真实 `git diff`（扣除首轮基线）与实测命令，按红线精准打回，最多 2 轮 |
-| **反向审查** | `review` | 脚本硬锁 `readonly` | 主控自己改完代码后独立把关，或审查现有改动 | 按 `[BLOCKING]` / `[ADVISORY]` 两级与可达触发路径过滤，最多 2 轮 |
+| **实现闭环（默认）** | `implement` | 默认 `yolo`（可按需切 `auto`/`workspace`/`readonly`） | 接口清晰、成块的后端、算法、数据处理、复杂 Bug 根因排查 | 主控扣除首轮基线，核验净 diff 和实跑结果 |
+| **反向审查** | `review` | 脚本硬锁 `readonly` | 主控自己改完代码后独立把关，或审查现有改动 | 主控核实发现，交付结论、位置与改法 |
 | **双盲方案** | `plan` | 脚本硬锁 `readonly` | 大架构选型、公共接口变更、跨模块重构、复杂排障 | 两端仅凭同一份中性任务书各自定稿，最后对照真实代码合并并标清分歧 |
 
 ---
@@ -116,16 +116,11 @@ pwsh -NoProfile -File "<skill-dir>\scripts\run-codex.ps1" `
 
 ## 核心设计
 
-- **同轮质证**。AGY 给每条阻断项稳定 ID。Codex 将接受项和契约内部分接受项当轮改完、验证，其余给证据和替代建议。AGY 核验源码后裁定，单项最多质证一轮，总返工仍限两轮。
-- **按风险独审**。双方通过后先查本地配置。配置启用审查者时按规模、范围、风险计 10 分，默认总分 ≥6 或实际路径风险 ≥3 触发。门禁锁到最终快照，代码变化须重审。Viewer 分别展示本轮回执、整单门禁与逐轮发现。
-
-- **私有 `app-server` 引擎与实时纠偏打断**：默认每单启动独立 `codex app-server --listen stdio://` 子进程并开放本地认证 Named Pipe 控制通道（保留 `-Engine exec` 兼容回退），支持运行中通过 [scripts/steer-codex.ps1](./scripts/steer-codex.ps1) 立即发 `turn/steer` 原地纠偏转向（带 `clientUserMessageId` 幂等对账）或 `turn/interrupt` 优雅中止/换轮，无需干等结束后 `resume`。
-- **可配置并发上限与自动 `git worktree` 隔离**：通过 Windows Named Pipe 跨进程排他锁与独立槽位表（[scripts/lib/slots.mjs](./scripts/lib/slots.mjs)）强制执行本地 `max_concurrency` 上限（默认 `4`，可用 `config-codex-loop.ps1 -Action set-concurrency` 修改，满额返回 `slots_full`），配合 Windows Job Object（`KILL_ON_JOB_CLOSE`）防止崩溃孤儿占槽；同仓并发写任务可通过 [scripts/worktree-codex.ps1](./scripts/worktree-codex.ps1) 自动执行 `prepare` / `inspect` / `integrate -DryRun` / `integrate` / `cleanup` 隔离集成闭环（`-LinkDirs` 为共享可写目录联接，仅适用于不会写入依赖目录的子单）。
-- **强结构化回执与主控核验**。Schema 与语义校验覆盖 12 个必填字段、三态载荷、只读边界及逐条 `review_responses`，主控再对照真实 diff 和调用契约复核。
-- **权限硬锁与续跑防提权**：`-TaskKind plan|review` 启动前拒绝任何写权限参数；跨 `$RunDir` 续跑若无法从本地状态或 `rollout` 还原原权限，直接报 `unknown_resume_mode` 退出，绝不静默落回 `--yolo`。
-- **脏工作区首轮基线保护**：`-CaptureBaseline` 在首次运行时记录 `HEAD`、`status`、`diff` 与 `diff --cached`，复用 `$RunDir` 开新会话（如遇 `active_writer`）时自动保留首轮基线不覆盖。
-- **实时可观测与桌面直达**：流式写入 `*.events.jsonl`（含实时命令/回复增量与轮中纠偏事件）与 `*.status.json`，支持通过 [scripts/wait-desktop-link.ps1](./scripts/wait-desktop-link.ps1) 快速拿到 `codex://threads/<id>` 链接，并自动将新派单登记到 Codex Desktop 的「Codex 派单」分区。
-- **防过度审查与防过度防御闭环**：严审细则见 [references/review-rubric.md](./references/review-rubric.md)，既用「同类联查 + 棘轮拦截」治改不全与复发坑，也要求主控在严审时揭穿“仅靠单测夹具”的假证据、核查只写不读死字段，并在反向审查/双盲方案中阻止未经拍板的扩边界防御写入项目规范。
+- 主控的发现准入、三档裁决及返工质证统一见 [review-rubric.md](./references/review-rubric.md)。`run-codex.ps1` 直调或续跑、第三方首审或复审，都从该文件读取同一段报告门槛。
+- 两种引擎共用结构化回执。默认 `app-server` 支持轮中纠偏与打断，`exec` 可应急接手。侧栏链接、事件流和状态文件可查看本轮进展。[steer-codex.ps1](./scripts/steer-codex.ps1)
+- `plan` / `review` 锁定只读权限，续跑无法还原原权限时报 `unknown_resume_mode`。实现首轮 `-CaptureBaseline` 保留既有未提交改动的基线，同一 RunDir 复用基线。
+- 并发上限由本机 `max_concurrency` 控制（默认 4），满槽返回 `slots_full`。同仓并发写通过独立工作树准备、巡检、试集成、集成与清理。[worktree-codex.ps1](./scripts/worktree-codex.ps1)
+- 双方验收后按本地配置评分。独审绑定最终快照，Viewer 展示逐轮回执与整单门禁。[第三方门禁协议](./references/third-party-gate.md)
 
 ---
 
@@ -140,7 +135,7 @@ codex-loop/
 ├── references/
 │   ├── codex-handoff.schema.json        # Codex 结构化回执 JSON Schema
 │   ├── adapters/dsh.md                  # 可选内置适配器说明
-│   ├── review-rubric.md                 # 严审、打回质证与终局裁定
+│   ├── review-rubric.md                 # 严审、过滤与质证的权威源，两条派单入口共读报告门槛
 │   └── third-party-gate.md              # 评分、独审配置、送审和人工裁决模板
 ├── tests/                               # 零依赖 node:test
 └── scripts/

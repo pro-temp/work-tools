@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -9,15 +9,29 @@ import { temporary } from './fixture.mjs';
 import { acquireSlot, releaseSlot } from '../scripts/lib/slots.mjs';
 
 const runner = fileURLToPath(new URL('../scripts/run-codex.ps1', import.meta.url));
+const rubric = new URL('../references/review-rubric.md', import.meta.url);
 const pill = '[Codex Loop](sidecar://codex-loop-viewer/viewer/)';
 
-test('wrapper and both engines publish recovery actions and respect the local viewer switch', async t => {
+function mockWrapper(t, cliSource) {
   const root = temporary(t);
   const bin = join(root, 'bin');
   const stub = join(bin, 'node_modules/@openai/codex/bin/codex.js');
   mkdirSync(dirname(stub), { recursive: true });
   writeFileSync(join(bin, 'codex.cmd'), '@exit /b 1');
-  writeFileSync(stub, `
+  writeFileSync(stub, cliSource);
+  const pwsh = resolveExecutable('pwsh.exe', root);
+  const slots = join(root, 'slots.json');
+  const env = { ...process.env, PATH: [bin, dirname(process.execPath), join(process.env.SystemRoot, 'System32')].join(';'),
+    USERPROFILE: root, CODEX_HOME: join(root, '.codex'), CODEX_LOOP_SLOTS_FILE: slots,
+    ANTIGRAVITY_APP_DATA_DIR: join(root, 'agy') };
+  const runDir = join(root, 'run');
+  const invoke = (args, script = runner) => spawnSync(pwsh, ['-NoProfile', '-NonInteractive', '-File', script,
+    '-WorkDir', root, '-RunDir', runDir, ...args], { env, encoding: 'utf8', windowsHide: true, timeout: 60000 });
+  return { root, pwsh, slots, env, runDir, invoke };
+}
+
+test('wrapper and both engines publish recovery actions and respect the local viewer switch', async t => {
+  const { root, pwsh, slots, env, runDir, invoke } = mockWrapper(t, `
     if (process.argv.includes('--version')) console.log('mock 1');
     else if (process.argv.includes('app-server')) {
       const lines = require('node:readline').createInterface({ input: process.stdin });
@@ -34,12 +48,6 @@ test('wrapper and both engines publish recovery actions and respect the local vi
       require('node:fs').writeFileSync(process.argv[process.argv.indexOf('-o') + 1], '{}');
     }
   `);
-  const pwsh = resolveExecutable('pwsh.exe', root);
-  const slots = join(root, 'slots.json');
-  const env = { ...process.env, PATH: [bin, dirname(process.execPath), join(process.env.SystemRoot, 'System32')].join(';'),
-    USERPROFILE: root, CODEX_HOME: join(root, '.codex'), CODEX_LOOP_SLOTS_FILE: slots,
-    ANTIGRAVITY_APP_DATA_DIR: join(root, 'agy') };
-  const runDir = join(root, 'run');
   const check = (r, kind, expectedPill = false) => {
     assert.equal(r.status, 1, String(r.error || r.stderr));
     const result = JSON.parse(r.stdout);
@@ -110,8 +118,7 @@ test('wrapper and both engines publish recovery actions and respect the local vi
     assert.match(action, /wait for it to exit/i);
   } finally { await releaseSlot('owner', slots); }
   const run = (kind, args, expectedPill = false) => {
-    const result = spawnSync(pwsh, ['-NoProfile', '-NonInteractive', '-File', runner, '-WorkDir', root,
-      '-RunDir', runDir, '-Prompt', 'offline', ...args], { env, encoding: 'utf8', windowsHide: true, timeout: 60000 });
+    const result = invoke(['-Prompt', 'offline', ...args]);
     return check(result, kind, expectedPill);
   };
   run('capacity', ['-ReportStartup'], true);
@@ -121,4 +128,99 @@ test('wrapper and both engines publish recovery actions and respect the local vi
   assert.match(action, /immediately start a new session.*same baseline/i);
   assert.doesNotMatch(action, /wait|exit/i);
   run('invalid_handoff', ['-ReportStartup', '-Engine', 'exec'], true);
+});
+
+// Exercise the two wire formats and let the real wrapper register the sidebar title.
+function captureCli() {
+  const fs = require('node:fs');
+  const send = value => console.log(JSON.stringify(value));
+  const id = process.env.MOCK_SESSION;
+  const handoff = JSON.stringify({ status: 'done', summary: 'checked', root_cause: null, changed_files: [],
+    guards_and_fallbacks: [], review_responses: [], verification: [], assumptions: [], design_concerns: [],
+    unverified_gaps: [], questions: [], permission_request: null });
+  if (process.argv.includes('--version')) return console.log('mock 1');
+  if (process.argv.includes('exec')) {
+    fs.writeFileSync(process.env.MOCK_PROMPT, fs.readFileSync(0));
+    fs.writeFileSync(process.argv[process.argv.indexOf('-o') + 1], handoff);
+    send({ type: 'thread.started', thread_id: id });
+    return;
+  }
+  require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+    const { method, params, id: rpcId } = JSON.parse(line);
+    const reply = result => send({ id: rpcId, result });
+    if (['thread/start', 'thread/resume', 'thread/read'].includes(method)) {
+      reply({ thread: { id, section: 'mock' } });
+    } else if (method === 'turn/start') {
+      fs.writeFileSync(process.env.MOCK_PROMPT, params.input[0].text);
+      const item = { id: 'answer', type: 'agentMessage', phase: 'final_answer', text: handoff };
+      reply({ turn: { id: 'turn-1' } });
+      send({ method: 'item/completed', params: { turnId: 'turn-1', item } });
+      send({ method: 'turn/completed', params: { turn: { id: 'turn-1', status: 'completed', items: [item] } } });
+    } else if (rpcId) reply({});
+  });
+}
+
+for (const engine of ['app-server', 'exec']) {
+  test(engine + ' receives one report gate on dispatch and resume and preserves the brief metadata', t => {
+    const { root, env, invoke } = mockWrapper(t, `(${captureCli})();`);
+    const gate = /<!-- codex-loop:evidence-gate:start -->([\s\S]*?)<!-- codex-loop:evidence-gate:end -->/
+      .exec(readFileSync(rubric, 'utf8'))[1].trim();
+    const id = '00000000-0000-4000-a000-000000000002';
+    env.MOCK_SESSION = id;
+    env.MOCK_PROMPT = join(root, 'received.txt');
+    const sessions = join(env.CODEX_HOME, 'sessions');
+    mkdirSync(sessions, { recursive: true });
+    writeFileSync(join(sessions, 'rollout-test-' + id + '.jsonl'), '{}\n');
+
+    const title = '核对设备预览';
+    const brief = join(root, '原始任务书.md');
+    const embedded = '\n\n' + gate + '\n保留本轮验收条件。';
+    const initial = '# ' + title + '\r\n核对调用方。' + (engine === 'exec' ? embedded : '');
+    const resume = '# 复核\n检查修订。' + (engine === 'app-server' ? embedded : '');
+    writeFileSync(brief, initial);
+    for (const [args, raw, source] of [
+      [['-Engine', engine, '-TaskKind', 'review', '-PromptFile', brief], initial, brief],
+      [['-SessionId', id, '-Prompt', resume], resume, null],
+    ]) {
+      const result = invoke(args);
+      assert.equal(result.status, 0, String(result.error || result.stderr || result.stdout));
+      const status = JSON.parse(result.stdout);
+      assert.equal(status.engine, engine);
+      assert.equal(status.sidebar_title, title);
+      assert.equal(status.source_prompt_file, source);
+      const received = readFileSync(env.MOCK_PROMPT, 'utf8');
+      assert.equal(received, readFileSync(status.prompt_file, 'utf8'));
+      assert.equal(received.split(gate).length, 2);
+      assert.equal(received, raw.includes(gate) ? raw : raw + '\n\n' + gate);
+      assert.equal(readFileSync(brief, 'utf8'), initial);
+    }
+  });
+}
+
+test('an unreadable or malformed rubric fails preflight before launching Codex', t => {
+  const { root, env, invoke } = mockWrapper(t, "require('node:fs').writeFileSync(process.env.MOCK_LAUNCH, 'launched');");
+  env.MOCK_LAUNCH = join(root, 'codex-called');
+  const installed = join(root, 'installed');
+  cpSync(new URL('../', import.meta.url), installed, { recursive: true });
+  const file = join(installed, 'references/review-rubric.md');
+  const start = '<!-- codex-loop:evidence-gate:start -->';
+  const end = '<!-- codex-loop:evidence-gate:end -->';
+  unlinkSync(file);
+  for (const [content, reason] of [
+    [null, /read|find|found/i],
+    [start, /found \[start\]/],
+    [start + end + end, /found \[start, end, end\]/],
+    [end + start, /found \[end, start\]/],
+    [start + '\r\n \t' + end, /empty/i],
+  ]) {
+    if (content !== null) writeFileSync(file, content);
+    const result = invoke(['-Prompt', '检查预览'], join(installed, 'scripts/run-codex.ps1'));
+    assert.equal(result.status, 1, String(result.error || result.stderr));
+    const status = JSON.parse(result.stdout);
+    assert.equal(status.error_kind, 'runner_error');
+    assert.ok(status.errors[0].includes(file), status.errors[0]);
+    assert.match(status.errors[0], reason);
+    assert.equal(JSON.parse(readFileSync(status.status_file)).state, 'failed');
+    assert.equal(existsSync(env.MOCK_LAUNCH), false);
+  }
 });
