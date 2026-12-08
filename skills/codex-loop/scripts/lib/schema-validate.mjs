@@ -63,9 +63,11 @@ function validateNode(value, schema, pathStr, errors) {
   }
 }
 
-export function validateHandoff(handoff, schema, taskKind = 'implement') {
+export function validateHandoff(handoff, schema, taskKind = 'implement', mode = '') {
   const errors = [];
   const normKind = String(taskKind || 'implement').toLowerCase();
+  const normMode = mode.toLowerCase();
+  const isReadOnly = normKind === 'plan' || normKind === 'review' || normMode === 'readonly';
   validateNode(handoff, schema, '$', errors);
 
   if (errors.length === 0) {
@@ -92,8 +94,10 @@ export function validateHandoff(handoff, schema, taskKind = 'implement') {
       }
     }
 
-    if ((normKind === 'plan' || normKind === 'review') && handoff.changed_files.length > 0) {
-      errors.push(`Invalid handoff: TaskKind '${normKind}' is read-only but 'changed_files' is non-empty.`);
+    if (isReadOnly) {
+      for (const field of ['changed_files', 'guards_and_fallbacks']) {
+        if (handoff[field].length) errors.push(`Invalid handoff: '${field}' must be empty on read-only turns.`);
+      }
     }
     if (normKind === 'plan' && handoff.review_responses.length) {
       errors.push('Invalid handoff: plan requires empty review_responses.');
@@ -105,8 +109,13 @@ export function validateHandoff(handoff, schema, taskKind = 'implement') {
       if (!id || ids.has(id)) errors.push(`${at}.id: expected a nonblank, unique review ID.`);
       ids.add(id);
       if (!response.rationale.trim()) errors.push(`${at}.rationale: reason required.`);
-      if (response.stance === 'accept' && !response.applied) errors.push(`${at}: accept requires applied=true.`);
-      if (response.stance === 'reject' && response.applied) errors.push(`${at}: reject requires applied=false.`);
+      if (isReadOnly) {
+        if (response.applied) errors.push(`${at}: read-only turns require applied=false.`);
+      } else if (response.stance === 'accept' && !response.applied) {
+        errors.push(`${at}: accept requires applied=true.`);
+      } else if (response.stance === 'reject' && response.applied) {
+        errors.push(`${at}: reject requires applied=false.`);
+      }
       if (response.stance !== 'accept') {
         if (!response.evidence.trim()) errors.push(`${at}.evidence: concrete evidence required.`);
         if (!response.codex_proposal.trim()) errors.push(`${at}.codex_proposal: proposal required.`);
@@ -119,10 +128,10 @@ export function validateHandoff(handoff, schema, taskKind = 'implement') {
 
 if (isMainModule(import.meta.url)) {
   try {
-    const [, , handoffPath, schemaPath, taskKind = 'implement'] = process.argv;
+    const [, , handoffPath, schemaPath, taskKind, mode] = process.argv;
     const handoff = JSON.parse(readFileSync(handoffPath, 'utf8'));
     const schema = JSON.parse(readFileSync(schemaPath, 'utf8'));
-    const res = validateHandoff(handoff, schema, taskKind);
+    const res = validateHandoff(handoff, schema, taskKind, mode);
     process.stdout.write(`${JSON.stringify(res)}\n`);
     process.exit(res.valid ? 0 : 1);
   } catch (err) {

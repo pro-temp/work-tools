@@ -568,7 +568,7 @@ async function main() {
   function validateRawCandidate(text) {
     try {
       const parsed = JSON.parse(text);
-      return { parsed, validation: validateHandoff(parsed, schemaObj, cfg.task_kind), parseError: null };
+      return { parsed, validation: validateHandoff(parsed, schemaObj, cfg.task_kind, cfg.requested_mode), parseError: null };
     } catch (err) {
       return { parsed: null, validation: null, parseError: err.message };
     }
@@ -1577,18 +1577,16 @@ async function main() {
           status.exit_code = 1;
           status.error_kind = 'invalid_handoff';
           status.errors.push(`Final assistant message is not valid JSON: ${localEval.parseError}`);
-        } else {
+        } else if (localEval.validation.valid) {
           status.handoff = localEval.parsed;
-          if (localEval.validation.valid) {
-            status.state = 'finished';
-            status.exit_code = 0;
-            runSucceeded = true;
-          } else {
-            status.state = 'failed';
-            status.exit_code = 1;
-            status.error_kind = 'invalid_handoff';
-            for (const e of localEval.validation.errors) status.errors.push(e);
-          }
+          status.state = 'finished';
+          status.exit_code = 0;
+          runSucceeded = true;
+        } else {
+          status.state = 'failed';
+          status.exit_code = 1;
+          status.error_kind = 'invalid_handoff';
+          for (const e of localEval.validation.errors) status.errors.push(e);
         }
       } else if (candidate && !candidate.confident) {
         status.handoff_raw_preview = candidate.text.length > 800 ? candidate.text.slice(0, 800) : candidate.text;

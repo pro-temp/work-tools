@@ -19,10 +19,10 @@ description: >-
 | 用户要的结果 | 调用 | 权限与基线 |
 | --- | --- | --- |
 | 实现或修复 | `./run-codex.ps1 -TaskKind implement -WorkDir $work -RunDir $run -PromptFile $brief -CaptureBaseline -ReportStartup` | 首轮扣除既有改动。项目内默认 `-Mode yolo`，系统/安装用 `auto`，沙箱用 `workspace`（可配 `-AddDir`），只读排查用 `readonly`。 |
-| 审查代码或 Diff | `./run-codex.ps1 -TaskKind review -WorkDir $work -RunDir $run -PromptFile $brief -ReportStartup` | 自动锁定 `readonly`，免基线。 |
-| 双盲独立方案 | `./run-codex.ps1 -TaskKind plan -WorkDir $work -RunDir $run -PromptFile $brief -ReportStartup` | 新开会话，自动锁定 `readonly`，免基线。 |
+| 审查代码或 Diff | `./run-codex.ps1 -TaskKind review -WorkDir $work -RunDir $run -PromptFile $brief -ReportStartup` | 自动锁定 `readonly`，省略 `-CaptureBaseline`。 |
+| 双盲独立方案 | `./run-codex.ps1 -TaskKind plan -WorkDir $work -RunDir $run -PromptFile $brief -ReportStartup` | 新开会话，自动锁定 `readonly`，省略 `-CaptureBaseline`。 |
 
-`review` 和 `plan` 的目标项目只读，脚本仍向 `$run` 写日志并登记桌面侧栏。若要求整机零写入，在已打开的独立会话中返回文本。
+只读任务（含 `implement -Mode readonly`）的 `changed_files` 和 `guards_and_fallbacks` 均填 `[]`。脚本仍向 `$run` 写日志并登记桌面侧栏。若要求整机零写入，在已打开的独立会话中返回文本。
 
 用户指定执行者时以用户为准。小改、零碎尾项、需边看页面边调的样式、交互和文案由主控处理。接口清楚、能独立验证的后端、算法、数据处理或复杂根因排查派给 Codex。混合需求中逻辑派 Codex，视觉与文案由主控完成或把关。
 
@@ -43,7 +43,7 @@ description: >-
 ### 2. 参数速查、启动链接与桌面接手
 
 - `-Engine app-server|exec` 默认 `app-server`，支持轮中纠偏与打断，协议异常时可切 `exec`。
-- `-Model`、`-ReasoningEffort low|medium|high|xhigh|ultra|max`、`-ServiceTier priority` 可覆盖本机 `~/.codex/config.toml` 档位。
+- 用户显式指定模型或思考档位时传对应的 `-Model` 或 `-ReasoningEffort low|medium|high|xhigh|ultra|max`。`-ServiceTier priority` 可覆盖服务档位。
 - `-AddDir` 配合 `workspace|auto` 扩展可写目录。`-MaxConcurrency` 只能收紧本地并发上限（默认 4）。批次、子单与工作树分别用 `-BatchId`、`-SubtaskId`、`-WorktreePath`。
 - 原会话续跑用 `./run-codex.ps1 -WorkDir $work -SessionId $id -RunDir $run -PromptFile $rework -ReportStartup`。脚本继承上一轮的模式、权限、额外目录、引擎、工作树、批次/子单与显式档位。
 
@@ -76,21 +76,21 @@ description: >-
 
 ### 5. 状态核对与统一验收入口
 
-先看顶层 `state`、`effective` 及 `error_kind`。失败按 `errors` 与 `suggested_action` 处理。`active_writer` 来自本地 worker 时检查、纠偏或等它退出；来自服务端或桌面时，用户接手就发原链接并停自动返工，主控继续负责则立即新开会话，在同一 `$run` 沿用首轮基线交接进度。
+核对顶层 `state` 与 `effective`，只有 `state: "finished"` 才消费 `handoff`。失败按 `error_kind`、`errors` 与 `suggested_action` 处理。`invalid_handoff` 在已确认的原会话仅纠正回执格式，沿用原结论与快照，不占 Codex 两轮业务审查配额。
 
-**收到任一模式（`implement` / `review` / `plan`）的 `done` 或 `needs_input` 回执后，验收、过滤、合并或向用户转述前，必须先读取 [review-rubric.md](references/review-rubric.md)，按其中的统一三档裁决执行。**
+`active_writer` 来自本地 worker 时检查、纠偏或等它退出。来自服务端或桌面时，用户接手就发原链接并停自动返工，主控继续负责则立即新开会话，在同一 `$run` 沿用首轮基线交接进度。
+
+**各模式收到 `done` 或 `needs_input` 回执，验收、过滤、合并或转述前必须先读 [review-rubric.md](references/review-rubric.md)，按三档裁决处理。**
 
 `needs_permission` 单走权限通道，列明命令/路径、目的与可逆性。获批后优先由主控代执行并回传结果，需要扩大作业范围才调整 `-AddDir` 或 `-Mode`。
 
-实现验收与原会话返工依 [review-rubric.md](references/review-rubric.md)。
-
 ## 反向审查（`-TaskKind review`）
 
-主控改完代码需独立把关，或用户要求审查现有改动/提交时使用。首行写 `# 审查：<主题>`，写明目标、业务约束、已有检查与精确范围（工作区 diff、暂存、未跟踪或指定提交/文件）。用户指定档位优先，日常审查可用 `-ReasoningEffort high`，鉴权、资金/库存、核心写入、对外发送或跨模块公共契约沿用强档位。
+任务书首行写 `# 审查：<主题>`，写明目标、业务约束、已有检查、比较基线、范围（工作区 diff、暂存、未跟踪或指定提交/文件）与非目标。合并审查聚焦合并引入或放大的回归、漏迁与双端冲突，未加重的父分支存量不标阻断。与其他模式一样，模型与 effort 默认沿用用户在 `~/.codex/config.toml` 中的选择，仅用户显式指定时才传相应的 `-Model` 或 `-ReasoningEffort`。
 
-要求 `summary` 以「通过」或「需修改」及阻断/建议数量开头。`changed_files`、`guards_and_fallbacks` 填 `[]`，只读验证命令写入 `verification`。准入的发现写入 `design_concerns`，`issue` 以 `[BLOCKING]` 或 `[ADVISORY]` 开头，附位置、后果、改法与复验办法。修复后需复审时沿用原 `-SessionId` 与 `-RunDir`。
+`summary` 以「通过」或「需修改」及阻断/建议数量开头，只读验证命令写入 `verification`。准入的发现写入 `design_concerns`，`issue` 以 `[BLOCKING]` 或 `[ADVISORY]` 开头，附位置、后果、改法与复验办法。复审沿用原 `-SessionId` 与 `-RunDir`，按[审查规程第 4 节](references/review-rubric.md)核销。
 
-审查验收与复审依 [review-rubric.md](references/review-rubric.md)。
+主控获授权自修时，先按[第三方门禁协议](references/third-party-gate.md)执行 `check-config`，`should_skip: true` 免审；启用时沿用本单改动前的基线（工作区已有待交付改动时勿在自修前补 `capture-baseline`，以免把被审改动扣入基线），验收后评分并 `finalize`。交付时注明 Codex 审查的版本与主控后续验证。
 
 ## 双盲独立方案（`-TaskKind plan`）
 
@@ -102,7 +102,7 @@ description: >-
 
 ## 第三方独立审查门禁与最终交付
 
-产生代码改动的闭环在双方验收并跑通检查后进入[第三方门禁](references/third-party-gate.md)。纯方案、纯只读审查与配置管理直接交付。
+产生代码改动的闭环在双方验收并跑通检查后完成[第三方门禁](references/third-party-gate.md)。纯方案、纯只读审查与配置管理直接交付。
 
 - `check-config` 纯查询省略 `-RunDir`，单任务建账加 `-RunDir $run`，`should_skip: true` 免审。多 worktree 在主仓集成前用共享目录执行 `check-config -RunDir $batchRun -BatchId $batch` 与 `capture-baseline`，联合验证后统一 `snapshot -MultiWorktree`。
 - 快照后执行 `assess`，按 `next_action` 续办。`run_subagent` 交干净只读子代理评分并 `record-score`。触发独审时送当前快照，按门禁协议处理回执，交付前须通过 `finalize -RunDir $run -WorkDir $work`。

@@ -86,11 +86,10 @@ pwsh -NoProfile -File "<skill-dir>\scripts\run-codex.ps1" `
   -ReportStartup `
   -CaptureBaseline
 
-# 2. 反向审查（自动锁死 readonly，日常审查可降思考档或试用轻量模型）
+# 2. 反向审查（自动锁定 readonly，沿用本机 Codex 模型与 effort）
 pwsh -NoProfile -File "<skill-dir>\scripts\run-codex.ps1" `
   -WorkDir "<工作区绝对路径>" `
   -TaskKind review `
-  -ReasoningEffort high `
   -PromptFile "<审查任务书路径>" `
   -RunDir "<运行目录>" `
   -ReportStartup
@@ -117,10 +116,10 @@ pwsh -NoProfile -File "<skill-dir>\scripts\run-codex.ps1" `
 ## 核心设计
 
 - 主控的发现准入、三档裁决及返工质证统一见 [review-rubric.md](./references/review-rubric.md)。`run-codex.ps1` 直调或续跑、第三方首审或复审，都从该文件读取同一段报告门槛。
-- 两种引擎共用结构化回执。默认 `app-server` 支持轮中纠偏与打断，`exec` 可应急接手。侧栏链接、事件流和状态文件可查看本轮进展。[steer-codex.ps1](./scripts/steer-codex.ps1)
+- 两种引擎共用结构化回执。主控仅消费顶层 `state: "finished"` 的 `handoff`。`invalid_handoff` 的错误和原文分别见 `errors`、`handoff_file`。默认 `app-server` 支持轮中纠偏与打断，`exec` 可应急接手。侧栏链接、事件流和状态文件可查看本轮进展。[steer-codex.ps1](./scripts/steer-codex.ps1)
 - `plan` / `review` 锁定只读权限，续跑无法还原原权限时报 `unknown_resume_mode`。实现首轮 `-CaptureBaseline` 保留既有未提交改动的基线，同一 RunDir 复用基线。
 - 并发上限由本机 `max_concurrency` 控制（默认 4），满槽返回 `slots_full`。同仓并发写通过独立工作树准备、巡检、试集成、集成与清理。[worktree-codex.ps1](./scripts/worktree-codex.ps1)
-- 双方验收后按本地配置评分。独审绑定最终快照，Viewer 展示逐轮回执与整单门禁。[第三方门禁协议](./references/third-party-gate.md)
+- 反向审查后主控自行修复，先查门禁配置，启用时沿用本单改动前的基线（勿在已有待交付改动后再补拍基线）。双方验收后按本地配置评分，独审绑定最终快照，Viewer 展示逐轮回执与整单门禁。[第三方门禁协议](./references/third-party-gate.md)
 
 ---
 
@@ -216,5 +215,5 @@ if (!$config.should_skip) {
 只读查询用 `gate-codex-loop.ps1 -Action check-config`，省略 `-RunDir`。多 worktree 派单时，每个子单使用独立 RunDir 和同一批次 ID；只在共享门禁目录初始化 `check-config -RunDir $batchRunDir -BatchId $batchId`（对子单使用带目录的预查会留下占位账本），集成后的主仓快照加 `-MultiWorktree`，评分、审查与 finalize 沿用共享目录。参数绑定、复审与计时见[第三方独立审查门禁](./references/third-party-gate.md)，内置 DSH 配置见[适配器专页](./references/adapters/dsh.md)。
 
 - **为什么实现模式默认 `-Mode yolo`**：Windows 下 Codex 的 `unelevated` 沙箱经常拦截项目内正常写/删文件，因此纯项目内作业默认使用 `yolo`，改由任务书边界 + 事后真实 `git diff` 严审兜底；涉及系统环境、全局安装或安全设置时请显式传 `-Mode auto` 或由主控报批代执行。
-- **只读模式的落盘边界**：`-TaskKind plan|review` 保证不对目标工作区写文件，但脚本仍会在 `$RunDir` 写入状态/事件日志并登记桌面侧栏。若场景严格要求本机零写入，直接在已打开的独立会话中输出文本即可。
-- **Codex 模型与思考档位**：`run-codex.ps1` 默认沿用 `~/.codex/config.toml` 配置。日常审查可先尝试降思考档（`-ReasoningEffort high`）或配合轻量审查模型（如 `gpt-6.2-sol`），再结合自己仓库的实测检出率与耗时校准。
+- `plan`、`review` 和 `implement -Mode readonly` 对目标项目只读，脚本仍会在 `$RunDir` 写入状态和事件日志并登记桌面侧栏。若要求本机零写入，在已打开的独立会话中输出文本即可。
+- 所有模式的 **Codex 模型与思考档位** 默认沿用用户在 `~/.codex/config.toml` 中的选择。仅用户显式指定时才传相应的 `-Model` 或 `-ReasoningEffort`。

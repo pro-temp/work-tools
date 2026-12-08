@@ -131,13 +131,16 @@ test('wrapper and both engines publish recovery actions and respect the local vi
 });
 
 // Exercise the two wire formats and let the real wrapper register the sidebar title.
+const initialHandoff = { status: 'done', summary: 'checked', root_cause: null, changed_files: [],
+  guards_and_fallbacks: [], review_responses: [], verification: [], assumptions: [], design_concerns: [],
+  unverified_gaps: [], questions: [], permission_request: null };
+const confirmed = { id: 'R1', stance: 'accept', rationale: 'verified the fix', evidence: '', codex_proposal: '', applied: false };
+
 function captureCli() {
   const fs = require('node:fs');
   const send = value => console.log(JSON.stringify(value));
   const id = process.env.MOCK_SESSION;
-  const handoff = JSON.stringify({ status: 'done', summary: 'checked', root_cause: null, changed_files: [],
-    guards_and_fallbacks: [], review_responses: [], verification: [], assumptions: [], design_concerns: [],
-    unverified_gaps: [], questions: [], permission_request: null });
+  const handoff = process.env.MOCK_HANDOFF;
   if (process.argv.includes('--version')) return console.log('mock 1');
   if (process.argv.includes('exec')) {
     fs.writeFileSync(process.env.MOCK_PROMPT, fs.readFileSync(0));
@@ -160,14 +163,19 @@ function captureCli() {
   });
 }
 
+function mockHandoffRunner(t) {
+  const fixture = mockWrapper(t, `(${captureCli})();`);
+  fixture.env.MOCK_SESSION = '00000000-0000-4000-a000-000000000002';
+  fixture.env.MOCK_PROMPT = join(fixture.root, 'received.txt');
+  return fixture;
+}
+
 for (const engine of ['app-server', 'exec']) {
   test(engine + ' receives one report gate on dispatch and resume and preserves the brief metadata', t => {
-    const { root, env, invoke } = mockWrapper(t, `(${captureCli})();`);
+    const { root, env, invoke } = mockHandoffRunner(t);
     const gate = /<!-- codex-loop:evidence-gate:start -->([\s\S]*?)<!-- codex-loop:evidence-gate:end -->/
       .exec(readFileSync(rubric, 'utf8'))[1].trim();
-    const id = '00000000-0000-4000-a000-000000000002';
-    env.MOCK_SESSION = id;
-    env.MOCK_PROMPT = join(root, 'received.txt');
+    const id = env.MOCK_SESSION;
     const sessions = join(env.CODEX_HOME, 'sessions');
     mkdirSync(sessions, { recursive: true });
     writeFileSync(join(sessions, 'rollout-test-' + id + '.jsonl'), '{}\n');
@@ -178,13 +186,16 @@ for (const engine of ['app-server', 'exec']) {
     const initial = '# ' + title + '\r\n核对调用方。' + (engine === 'exec' ? embedded : '');
     const resume = '# 复核\n检查修订。' + (engine === 'app-server' ? embedded : '');
     writeFileSync(brief, initial);
-    for (const [args, raw, source] of [
-      [['-Engine', engine, '-TaskKind', 'review', '-PromptFile', brief], initial, brief],
-      [['-SessionId', id, '-Prompt', resume], resume, null],
+    for (const [args, raw, source, handoff] of [
+      [['-Engine', engine, '-TaskKind', 'review', '-PromptFile', brief], initial, brief, initialHandoff],
+      [['-SessionId', id, '-Prompt', resume], resume, null, { ...initialHandoff, review_responses: [confirmed] }],
     ]) {
+      env.MOCK_HANDOFF = JSON.stringify(handoff);
       const result = invoke(args);
       assert.equal(result.status, 0, String(result.error || result.stderr || result.stdout));
       const status = JSON.parse(result.stdout);
+      assert.equal(status.state, 'finished');
+      assert.deepEqual(status.handoff, handoff);
       assert.equal(status.engine, engine);
       assert.equal(status.sidebar_title, title);
       assert.equal(status.source_prompt_file, source);
@@ -194,6 +205,26 @@ for (const engine of ['app-server', 'exec']) {
       assert.equal(received, raw.includes(gate) ? raw : raw + '\n\n' + gate);
       assert.equal(readFileSync(brief, 'utf8'), initial);
     }
+  });
+
+  test(engine + ' rejects write claims in readonly implement and preserves the raw handoff', t => {
+    const { env, invoke } = mockHandoffRunner(t);
+    env.MOCK_HANDOFF = JSON.stringify({ ...initialHandoff,
+      changed_files: [{ path: 'f', change: 'edited' }],
+      guards_and_fallbacks: [{ location: 'f:1', guard: 'new check', evidence: 'caller:3' }],
+      review_responses: [{ ...confirmed, applied: true }],
+    }, null, 2);
+    const result = invoke(['-Engine', engine, '-TaskKind', 'implement', '-Mode', 'readonly', '-Prompt', '检查现有修复']);
+    assert.equal(result.status, 1, String(result.error || result.stderr || result.stdout));
+    const status = JSON.parse(result.stdout);
+    assert.equal(status.state, 'failed');
+    assert.equal(status.error_kind, 'invalid_handoff');
+    assert.equal(status.handoff, null);
+    for (const field of ['changed_files', 'guards_and_fallbacks', 'applied']) {
+      assert.ok(status.errors.some(error => error.includes(field)), status.errors.join('\n'));
+    }
+    assert.deepEqual(JSON.parse(readFileSync(status.status_file, 'utf8')), status);
+    assert.equal(readFileSync(status.handoff_file, 'utf8'), env.MOCK_HANDOFF);
   });
 }
 

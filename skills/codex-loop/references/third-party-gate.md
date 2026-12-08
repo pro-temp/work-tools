@@ -1,6 +1,6 @@
 # 第三方独立审查门禁
 
-实现闭环或反向审查后实际产生代码改动，在双方同意当前版本并通过验收命令后进入门禁。纯计划、纯只读审查与配置管理直接交付。下文命令从本 Skill 的 `scripts` 目录执行，`$work` 是待交付工作区，`$run` 是本单门禁运行目录。
+实现闭环或反向审查后实际产生代码改动，在双方同意当前版本并通过验收命令后，对该版本评分、按需独审并终检。纯计划、纯只读审查与配置管理直接交付。下文命令从本 Skill 的 `scripts` 目录执行，`$work` 是待交付工作区，`$run` 是本单门禁运行目录。
 
 ## 配置与零开销短路
 
@@ -14,7 +14,7 @@
 ./gate-codex-loop.ps1 -Action capture-baseline -WorkDir $work -RunDir $run -BatchId $batch
 ```
 
-单任务首轮的 `-CaptureBaseline` 自动留存原始 Git 字节；主控自行实施也可在改代码前单独执行 `capture-baseline`（已有完整基线会被保留）。
+单任务首轮的 `-CaptureBaseline` 自动留存原始 Git 字节。主控自行实施须在开始本单改动前执行 `capture-baseline`（已有完整基线会被保留）。`review` 后自修先 `check-config -RunDir $run`；仅在尚未落盘本单改动前才补 `capture-baseline`，若工作区已有主控待交付改动则沿用原基线或直接相对 `HEAD` 拍快照，避免把被审改动扣入基线。
 
 **本地配置管理**：读取 `CODEX_LOOP_CONFIG`（默认 `~/.config/codex-loop/config.json`）。缺失表示未配置，损坏会报错。先 `show` 定位目标，按用户授权只改对应字段，再 `doctor` 核验。仅调整 `max_concurrency`（默认 `4`）不会启用独审；`set-reviewer` 替换指定 ID 整条配置，编辑已有项须保留其余字段；删除单条用 `remove-reviewer`，清空整份才用 `clear`。展示配置前去除 `extra_env` 密钥及含密钥的参数。
 

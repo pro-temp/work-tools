@@ -780,7 +780,7 @@ function Invoke-SlotsCommand([hashtable]$NodeLaunch, [string]$Command, [hashtabl
     return ($text | ConvertFrom-Json -AsHashtable)
 }
 
-function Invoke-ValidateHandoff([hashtable]$NodeLaunch, [string]$HandoffPath, [string]$SchemaPath, [string]$Kind) {
+function Invoke-ValidateHandoff([hashtable]$NodeLaunch, [string]$HandoffPath, [string]$SchemaPath, [string]$Kind, [string]$Mode) {
     $validatorScript = Join-Path $PSScriptRoot 'lib\schema-validate.mjs'
     $psi = [Diagnostics.ProcessStartInfo]::new($NodeLaunch.FilePath)
     $psi.UseShellExecute = $false
@@ -793,6 +793,7 @@ function Invoke-ValidateHandoff([hashtable]$NodeLaunch, [string]$HandoffPath, [s
     $psi.ArgumentList.Add($HandoffPath)
     $psi.ArgumentList.Add($SchemaPath)
     $psi.ArgumentList.Add($Kind)
+    $psi.ArgumentList.Add($Mode)
     $p = [Diagnostics.Process]::Start($psi)
     $outTask = $p.StandardOutput.ReadToEndAsync()
     $p.WaitForExit(15000) | Out-Null
@@ -1557,16 +1558,15 @@ try {
                 }
             }
 
-            $handoffValid = $false
             if ($status.exit_code -eq 0 -and (Test-Path -LiteralPath $handoffFile -PathType Leaf)) {
                 $handoffRaw = [System.IO.File]::ReadAllText($handoffFile, $utf8NoBom)
                 if (-not [string]::IsNullOrWhiteSpace($handoffRaw)) {
                     try {
-                        $status.handoff = $handoffRaw | ConvertFrom-Json -ErrorAction Stop
+                        $parsedHandoff = $handoffRaw | ConvertFrom-Json -ErrorAction Stop
                         # Use the exact same JSON Schema + bidirectional three-state validator as app-server.
-                        $valRes = Invoke-ValidateHandoff $nodeExe $handoffFile $schemaFile $TaskKind
+                        $valRes = Invoke-ValidateHandoff $nodeExe $handoffFile $schemaFile $TaskKind $Mode
                         if ($valRes.valid) {
-                            $handoffValid = $true
+                            $status.handoff = $parsedHandoff
                         } else {
                             foreach ($issue in @($valRes.errors)) { $errList.Add("$issue") }
                             $status.errors = @($errList | Select-Object -Unique)
@@ -1582,7 +1582,7 @@ try {
             }
 
             if ($status.state -eq 'running') {
-                $status.state = if ($status.exit_code -eq 0 -and $handoffValid) { 'finished' } else { 'failed' }
+                $status.state = if ($status.exit_code -eq 0 -and $null -ne $status.handoff) { 'finished' } else { 'failed' }
             }
             # Cover short runs and an unsuccessful early attempt. Cancellation must not start a new helper.
             if ($waited -and $status.native_session -and -not ($status.sidebar_registered -and $status.sidebar_title)) {

@@ -60,7 +60,7 @@
     },
     "review_responses": {
       "type": "array",
-      "description": "Use [] on initial implement, review, and all plan turns. On implement/review rework or ruling turns answer each stable review ID once.",
+      "description": "Use [] on initial implement and review turns and all plan turns. On writable implement rework or ruling turns answer each assigned ID once. Read-only rechecks may resolve IDs in summary or, when structured responses are requested, answer each ID once with applied=false for every stance.",
       "items": {
         "type": "object",
         "additionalProperties": false,
@@ -71,7 +71,7 @@
           "rationale": { "type": "string", "description": "Direct reason for this stance." },
           "evidence": { "type": "string", "description": "Concrete file:line, caller, contract or observed output. May be empty on accept when there is no new fact." },
           "codex_proposal": { "type": "string", "description": "Alternative or recommendation on partial/reject. Use an empty string on accept." },
-          "applied": { "type": "boolean", "description": "Whether this item's code change was applied in this turn." }
+          "applied": { "type": "boolean", "description": "True only for a change made by this executor in this turn. On writable implement turns accept requires true, reject requires false and partial reflects the change made. On read-only turns all stances use false, including accept when confirming someone else's fix." }
         }
       }
     },
