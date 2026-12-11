@@ -46,10 +46,18 @@
 | `jev_model` | 默认 `jev-1.14.0`，可指定其他非空模型名或别名。 |
 | `jev_api_key` | 手动在本地 JSON 填非空字符串；省略或设为 `null` 时读取 `TYPESAFE_API_KEY`。密钥没有 CLI 参数。 |
 | `jev_endpoint` | 默认 `https://api.typesafe.ai/v1/systemone`。支持 HTTPS，环回 `127.0.0.1`、`localhost`、`[::1]` 支持 HTTP。 |
-| `jev_timeout_sec` | 整数 1–2147483，默认 15 秒。请求与正文读取共用该时限，仅当连接在 TLS 握手建立前以 `ECONNRESET` 断开时，在剩余时间内补发一次。 |
+| `jev_timeout_sec` | 整数 1–2147483，默认 15 秒。所有建连尝试、发送和读取正文共用同一时限。仅当 Node 明确报告 TLS 握手完成前对端关闭连接时，快筛才在剩余时间内立即重试，最多重试两次。普通 `ECONNRESET`、请求发出后的断连和所有 HTTP 响应都不会触发重发。 |
 | `jev_long_context` | 默认 `false`。启用后发送长上下文请求头。 |
 
 `show` 掩码显示 Jev 密钥，`set-gate` 修改其他字段会保留原值。`doctor.assessor` 离线报告模型、密钥来源和可用性。门禁账本只记公开设置。独审进程仅在其自身 `extra_env` 显式配置时获得该环境密钥。用 `set-reviewer` 替换已有项时须填写要保留的密钥原值。配置校验会拒绝 Jev 密钥字段中的 `[REDACTED]`。
+
+排查 `network_error` 时，可在 Windows 对默认端点重复执行以下无凭据的 HEAD 请求。命令绕过显式 HTTP 代理，系统 TUN 路由仍然生效。比较显式代理路径时去掉 `--noproxy "*"`。
+
+```powershell
+curl.exe -q --noproxy "*" --http1.1 --max-time 15 -sS -I -o NUL -w 'http=%{http_code} port=%{local_port} tcp=%{time_connect} tls=%{time_appconnect} total=%{time_total}\n' https://api.typesafe.ai/v1/systemone
+```
+
+HTTP 405 表示已完成 TLS 握手且端点收到了 HEAD。若 TCP 很快连上，TLS 用时却为零，且总在约 5 秒时报错，按时间与源端口核对 TUN 的拨号记录。这样即可定位握手阶段，无需发送评分快照或密钥。
 
 ## 导出快照与独立静态评分
 

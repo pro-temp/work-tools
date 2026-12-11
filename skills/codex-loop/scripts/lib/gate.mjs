@@ -429,4 +429,8 @@ export async function gateAction(action, input) {
   return result;
 }
 
-if (isMainModule(import.meta.url)) await jsonCli(gateAction);
+if (isMainModule(import.meta.url)) {
+  await jsonCli(gateAction);
+  // PowerShell waits for exit. An aborted fetch can leave its TLS handshake alive after the receipt.
+  if (process.argv[2] === 'assess') process.stdout.end(() => process.exit());
+}

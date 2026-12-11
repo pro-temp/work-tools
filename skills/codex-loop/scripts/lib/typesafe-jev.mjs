@@ -84,24 +84,33 @@ function interpret(result, model, latency_ms, state, stat) {
       raw_confidence: { scope: scope.confidence, risk: risk.confidence, needs_caller_context: needs_caller_context.noul } } } };
 }
 
+async function fetchJev(endpoint, request, body) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      // A stream prevents fetch from replaying the POST internally on HTTP 421.
+      return await fetch(endpoint, { ...request, body: body.stream(), duplex: 'half' });
+    } catch (error) {
+      const cause = error.cause;
+      if (attempt === 3 || request.signal.aborted || cause?.code !== 'ECONNRESET'
+        || cause.message !== 'Client network socket disconnected before secure TLS connection was established') throw error;
+    }
+  }
+}
+
 export async function assessJev({ gate, apiKey, state, task, patch, stat }) {
   const model = gate.jev_model ?? defaultJevModel;
   const prepared = prepareBody(model, task, state, patch, stat);
   if (prepared.fallback_reason) return prepared;
-  const headers = { Authorization: 'Bearer ' + apiKey, 'Content-Type': 'application/json' };
+  const body = new Blob([prepared.body]);
+  const headers = { Authorization: 'Bearer ' + apiKey, 'Content-Type': 'application/json', 'Content-Length': String(body.size) };
   if (gate.jev_long_context) headers['TypeSafe-Danger-Zone-Long-Context'] = 'true';
   const signal = AbortSignal.timeout((gate.jev_timeout_sec ?? 15) * 1000);
   const endpoint = gate.jev_endpoint ?? 'https://api.typesafe.ai/v1/systemone';
-  const request = { method: 'POST', headers, body: prepared.body, signal, redirect: 'manual' };
+  const request = { method: 'POST', headers, signal, redirect: 'manual' };
   const start = performance.now();
   let result;
   try {
-    const response = await fetch(endpoint, request).catch(error => {
-      const cause = error?.cause;
-      if (signal.aborted || cause?.code !== 'ECONNRESET' || typeof cause.message !== 'string'
-        || !/disconnected before secure TLS connection was established/i.test(cause.message)) throw error;
-      return fetch(endpoint, request);
-    });
+    const response = await fetchJev(endpoint, request, body);
     if (!response.ok) {
       if (response.status === 400) {
         try {

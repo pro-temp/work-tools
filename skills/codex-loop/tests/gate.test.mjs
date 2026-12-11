@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { configAction } from '../scripts/lib/config.mjs';
 import { gateAction, readGate } from '../scripts/lib/gate.mjs';
 import { computeSnapshot, volumeScore, workspaceFingerprint } from '../scripts/lib/review-snapshot.mjs';
@@ -443,7 +446,7 @@ test('low confidence Jev scores respect hard fallbacks and commit the matching l
   assert.equal(locked.gate_locked, true);
 });
 
-test('Jev retries a pre-handshake TLS reset once with the original request and deadline', async t => {
+test('Jev recovers from two pre-handshake disconnects with one request body and deadline', async t => {
   const f = await jevGate(t);
   let disconnect = socket => socket.destroy();
   const peer = createServer(socket => socket.once('data', () => disconnect(socket)));
@@ -459,28 +462,56 @@ test('Jev retries a pre-handshake TLS reset once with the original request and d
   };
   const attempts = t.mock.method(globalThis, 'fetch');
   attempts.mock.mockImplementationOnce(fetchFromPeer);
+  attempts.mock.mockImplementationOnce(fetchFromPeer, 1);
   const recovered = await f.assess();
   assert.equal(recovered.next_action, 'finalize');
   assert.ok(recovered.assessment.assessor.latency_ms >= Math.floor(attemptMs));
-  assert.equal(attempts.mock.callCount(), 2);
-  const [first, second] = attempts.mock.calls;
+  assert.equal(attempts.mock.callCount(), 3);
+  const [first, second, third] = attempts.mock.calls;
   const beforeHandshake = /disconnected before secure TLS connection was established/i;
-  await assert.rejects(first.result, ({ cause }) => cause.code === 'ECONNRESET' && beforeHandshake.test(cause.message));
-  assert.equal(first.arguments[0], second.arguments[0]);
-  assert.equal(first.arguments[1].signal, second.arguments[1].signal);
-  assert.equal(first.arguments[1].body, second.arguments[1].body);
+  for (const failed of [first, second]) {
+    await assert.rejects(failed.result, ({ cause }) => cause.code === 'ECONNRESET' && beforeHandshake.test(cause.message));
+    assert.equal(failed.arguments[0], third.arguments[0]);
+    assert.equal(failed.arguments[1].signal, third.arguments[1].signal);
+    assert.equal(failed.arguments[1].headers, third.arguments[1].headers);
+  }
   assert.equal(f.mock.requests.length, 1);
+  const [{ body, headers }] = f.mock.requests;
+  assert.equal(body.state.snapshot_id, f.snapshotId);
+  assert.equal(Number(headers['content-length']), Buffer.byteLength(JSON.stringify(body)));
 
   attempts.mock.resetCalls();
   attempts.mock.mockImplementation(fetchFromPeer);
   assert.equal((await f.assess()).fallback_reason, 'network_error');
-  assert.equal(attempts.mock.callCount(), 2);
+  assert.equal(attempts.mock.callCount(), 3);
 
   attempts.mock.resetCalls();
   disconnect = socket => socket.resetAndDestroy();
   assert.equal((await f.assess()).fallback_reason, 'network_error');
   assert.equal(attempts.mock.callCount(), 1);
   await assert.rejects(attempts.mock.calls[0].result, ({ cause }) => cause.code === 'ECONNRESET' && !beforeHandshake.test(cause.message));
+});
+
+test('the assess CLI exits on its shared deadline while the retry is still awaiting TLS', async t => {
+  let handshakes = 0;
+  let peerTimedOut = false;
+  const peer = createServer(socket => socket.once('data', () => {
+    if (++handshakes === 1) return socket.end();
+    socket.once('error', error => assert.equal(error.code, 'ECONNRESET')); // Closing the CLI can reset this socket on Windows.
+    socket.setTimeout(5000, () => { peerTimedOut = true; socket.end(); });
+  }));
+  await new Promise(resolve => peer.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => peer.close(resolve)));
+  const f = await jevGate(t, { jev_endpoint: 'https://127.0.0.1:' + peer.address().port, jev_timeout_sec: 1 });
+  const ledger = readGate(f.runDir);
+  const script = fileURLToPath(new URL('../scripts/gate-codex-loop.ps1', import.meta.url));
+  const { stdout } = await promisify(execFile)('pwsh', ['-NoProfile', '-NonInteractive', '-File', script,
+    '-Action', 'assess', '-RunDir', f.runDir, '-SnapshotId', f.snapshotId, '-Task', 'Check the change'], { windowsHide: true });
+  assert.deepEqual(JSON.parse(stdout), { ok: true, assessed: false, next_action: 'run_subagent',
+    snapshot_id: f.snapshotId, fallback_reason: 'timeout' });
+  assert.equal(handshakes, 2);
+  assert.equal(peerTimedOut, false, 'PowerShell waited for the peer to close the abandoned handshake');
+  assert.deepEqual(readGate(f.runDir), ledger);
 });
 
 test('a disconnect after Jev response headers does not resend the request', async t => {
@@ -492,11 +523,13 @@ test('a disconnect after Jev response headers does not resend the request', asyn
     partial.destroy();
     return response;
   });
-  for (const [status, reason] of [[200, 'network_error'], [400, 'http_error']]) {
+  for (const [status, reason] of [[200, 'network_error'], [400, 'http_error'], [421, 'http_error']]) {
+    const previousRequests = f.mock.requests.length;
     attempts.mock.resetCalls();
     f.mock.reply = (_req, res) => { partial = res; res.writeHead(status); res.write('{'); };
     assert.equal((await f.assess()).fallback_reason, reason);
     assert.equal(attempts.mock.callCount(), 1);
+    assert.equal(f.mock.requests.length, previousRequests + 1);
     assert.equal((await attempts.mock.calls[0].result).bodyUsed, true);
   }
 });
