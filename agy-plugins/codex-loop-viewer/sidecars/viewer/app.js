@@ -857,6 +857,7 @@
 
   function assessorLabel(a) {
     if (!a) return '';
+    if (a.provider === 'rule') return '<span class="gate-assessor">评分：规则跳过</span>';
     const model = a.response_model || a.model;
     const parts = ['评分：' + (a.provider === 'typesafe' ? 'Jev' : '子代理') + (model ? ' (' + model + ')' : '')];
     if (a.latency_ms !== null) parts.push(a.latency_ms < 1000 ? a.latency_ms + 'ms' : (a.latency_ms / 1000).toFixed(1) + 's');
@@ -871,6 +872,9 @@
     const raw = (kind, file, text) => `<button type="button" class="btn xs" data-run-id="${esc(run.id)}" data-raw-turn="${esc(file)}" data-raw-kind="${kind}">${text}</button>`;
     const scores = [['规模', g.volume, 3], ['范围', g.scope, 3], ['风险', g.risk, 4], ['总分', g.total_score, 10]]
       .filter(([, score]) => score != null).map(([label, score, max]) => `<span>${label} <b>${esc(score)} / ${max}</b></span>`).join('');
+    const excluded = g.excluded_from_scoring;
+    const excludedLabel = excluded?.files > 0
+      ? `<span title="${esc(excluded.paths.join('\n'))}">已排除 ${esc(excluded.files)} 文件（+${esc(excluded.additions)}/-${esc(excluded.deletions)}）</span>` : '';
     const latestReview = g.third_party_reviews?.at(-1);
     const summaryModelBadge = renderReviewerModelBadge(
       latestReview?.model || g.reviewer?.model,
@@ -888,7 +892,7 @@
     return `<details class="block gate-detail" data-key="${esc(key)}"${openAttr(key, ['blocked', 'inconclusive', 'needs_user'].includes(g.final_status))}>
       <summary><span class="summary-label">${title}${g.reviewer?.display_name ? ` · ${esc(g.reviewer.display_name)}` : ''}</span>${g.review_in_progress ? liveReviewTiming(latestReview) : ''}${summaryModelBadge ? `<span class="summary-meta">${summaryModelBadge}</span>` : ''}</summary>
       <div class="handoff-body">
-        ${scores ? `<div class="gate-scores">${scores}${assessorLabel(g.assessor)}</div>` : ''}
+        ${scores ? `<div class="gate-scores">${scores}${assessorLabel(g.assessor)}${excludedLabel}</div>` : ''}
         ${g.snapshot_id ? `<div class="gate-snapshot">snapshot_id <code>${esc(g.snapshot_id)}</code></div>` : ''}
         ${showTopReason ? `<div class="gate-summary-text">${esc(g.final_reason)}</div>` : ''}
         ${g.third_party_reviews.map((r) => {

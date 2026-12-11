@@ -150,6 +150,7 @@ codex-loop/
         ├── config.mjs / gate.mjs        # 配置契约、快照绑定和账本状态转换
         ├── adapters/                    # index 注册 cli、mcp 和 dsh-headless，隔离启动与回执协议
         ├── review-snapshot.mjs          # 私有 Git 索引、净 diff、只读指纹
+        ├── score-globs.mjs              # 评分排除规则校验与路径匹配
         ├── third-party-runner.mjs       # 审查器调用与进程树超时回收
         ├── review-receipt.mjs           # JSON 与 Markdown 独审回执归一化
         ├── review-io.mjs / invoke-review-command.ps1  # 原子记账与命令入口
@@ -168,7 +169,9 @@ codex-loop/
 
 在 `scripts/` 下执行。默认配置位于 `~/.config/codex-loop/config.json`，用 `CODEX_LOOP_CONFIG` 可切换配置文件。下例的 `review-agent review` 代表你已安装、可从 stdin 读取提示的只读命令，请按本机入口替换。
 
-默认由只读子代理评分。运行 `./config-codex-loop.ps1 -Action set-gate -AssessorProvider typesafe` 启用 Jev，追加 `-JevLongContext:$true` 可启用长上下文。模型、端点和总超时可分别用 `-JevModel`、`-JevEndpoint`、`-JevTimeoutSec` 设置。Jev 会向端点发送任务与净 diff，缺密钥、命中回退条件或接口故障时交由只读子代理评分。
+默认由只读子代理评分。运行 `./config-codex-loop.ps1 -Action set-gate -AssessorProvider typesafe` 启用 Jev，追加 `-JevLongContext:$true` 可启用长上下文。模型、端点和总超时可分别用 `-JevModel`、`-JevEndpoint`、`-JevTimeoutSec` 设置。Jev 会向端点发送任务与评分补丁，缺密钥、需要调用方证据或接口故障时交由只读子代理评分。
+
+`risk_gate.score_exclude_globs` 默认为 `[]`，前端测试脚本照常计分。用户要求“排除后端测试类出评分”时，主控先 `./config-codex-loop.ps1 -Action show`，保留仍需使用的规则，按实际技术栈选择 Java/Kotlin 的 `**/src/test/**/*.java`、`**/src/test/**/*.kt`，C# 的 `**/*.Tests/**/*.cs` 或 Go 的 `**/*_test.go`。避免用 `**/*Test*.java` 误排业务类。已有规则为空且用户只要求排除 Java 测试时，运行 `./config-codex-loop.ps1 -Action set-gate -ScoreExcludeGlobs @('**/src/test/**/*.java')`。用户要求清空时传 `-ScoreExcludeGlobs @()`。按授权设置后运行 `./config-codex-loop.ps1 -Action doctor`。正式独审和终检覆盖完整快照。
 
 也可以将下面三个字段合并到 `~/.config/codex-loop/config.json` 的 `risk_gate`，保留其余门禁字段和既有审查者配置。密钥可手动填入 `risk_gate.jev_api_key`，省略或设为 `null` 时读取环境变量 `TYPESAFE_API_KEY`。`show` 掩码显示密钥，`doctor` 离线报告来源。
 
@@ -195,12 +198,12 @@ if (!$config.should_skip) {
     $score = $result.assessment
     if ($result.next_action -eq 'run_subagent') {
         $sw = [Diagnostics.Stopwatch]::StartNew()
-        # 在此派发只读子代理，等到取得它返回的 $assessmentJson
+        # 子代理读取 $result.score_diff_file（省略时读取 $run/final-diff.patch），返回 $assessmentJson
         $sw.Stop()
         $assessment = $assessmentJson | ConvertFrom-Json -AsHashtable
         $assessment.assessor = @{ provider = 'subagent'; model = $config.config_snapshot.risk_gate.assessor_model
             latency_ms = [int64]$sw.ElapsedMilliseconds; fallback_reason = $result.fallback_reason }
-        $score = ./gate-codex-loop.ps1 -Action record-score -RunDir $run -SnapshotId $s.snapshot_id -AssessmentJson (ConvertTo-Json $assessment -Compress -Depth 6) | ConvertFrom-Json
+        $score = ./gate-codex-loop.ps1 -Action record-score -RunDir $run -SnapshotId $s.snapshot_id -ScoreContextId $result.score_context_id -AssessmentJson (ConvertTo-Json $assessment -Compress -Depth 6) | ConvertFrom-Json
     }
     if ($result.next_action -in @('run_review', 'already_locked') -or $score.decision -eq 'trigger') {
         ./run-third-party-review.ps1 -RunDir $run -WorkDir $work -SnapshotId $s.snapshot_id -Task $goal

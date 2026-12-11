@@ -629,10 +629,15 @@ function gateSummary(manifest, detailed = false) {
     reviewer,
   };
   if (!detailed) return summary;
+  const excluded = state.volume_metrics?.excluded_from_scoring;
+  if (excluded) {
+    const { files, lines, additions, deletions, paths } = excluded;
+    summary.excluded_from_scoring = { files, lines, additions, deletions, paths };
+  }
   const a = state.assessment?.assessor;
   return {
     ...summary,
-    assessor: ['subagent', 'typesafe'].includes(a?.provider) ? {
+    assessor: ['subagent', 'typesafe', 'rule'].includes(a?.provider) ? {
       provider: a.provider,
       model: typeof a.model === 'string' ? a.model : null,
       response_model: typeof a.response_model === 'string' ? a.response_model : null,

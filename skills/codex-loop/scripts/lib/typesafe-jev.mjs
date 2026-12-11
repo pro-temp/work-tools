@@ -54,6 +54,8 @@ function prepareBody(model, task, state, patch, stat) {
   if (unknownBinary) return { fallback_reason: 'binary_context_required' };
   const { lines, files, volume } = state.volume_metrics;
   const context = { task, snapshot_id: state.snapshot_id, volume_metrics: { lines, files, volume }, diff_stat: stat, diff };
+  const excluded = state.volume_metrics.excluded_from_scoring;
+  if (excluded?.files > 0) context.excluded_from_scoring = { files: excluded.files, lines: excluded.lines, paths: excluded.paths };
   const body = JSON.stringify({ model, state: context, questions });
   if (Buffer.byteLength(body) > 32 * 1024 * 1024) return { fallback_reason: 'context_budget_exceeded' };
   return { body };

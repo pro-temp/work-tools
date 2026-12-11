@@ -2,12 +2,202 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { configAction } from '../scripts/lib/config.mjs';
 import { gateAction, readGate } from '../scripts/lib/gate.mjs';
 import { computeSnapshot, volumeScore, workspaceFingerprint } from '../scripts/lib/review-snapshot.mjs';
+import { git as runGit } from '../scripts/lib/worktree.mjs';
 import { assessment, change, cli, jevResponse, mockJev, pass, profilePatch, ready, repo, temporary } from './fixture.mjs';
+
+const javaTests = '**/src/test/**/*.java';
+function writePath(f, path, bytes) {
+  mkdirSync(dirname(join(f.workDir, path)), { recursive: true });
+  f.write(path, bytes);
+}
+
+test('Jev and subagents use the scored files and counts, with separate full snapshot and rule bindings', async t => {
+  const f = await jevGate(t);
+  const java = 'orders/src/test/订单 验收.java';
+  writePath(f, java, 'excluded test source\n'.repeat(300));
+  writePath(f, 'src/test/web.spec.js', 'frontend test\n');
+  const initial = await f.action('snapshot');
+  assert.deepEqual(initial.volume_metrics, { additions: 302, deletions: 1, lines: 303, files: 3,
+    multi_worktree: false, volume: 3, attribution_warnings: [] });
+  assert.ok(!('score_context_id' in initial));
+  const fullPatch = readFileSync(join(f.runDir, 'final-diff.patch'));
+  const fullStat = readFileSync(join(f.runDir, 'diff-stat.txt'));
+  const setRules = async rules => {
+    await configAction('set-gate', { gate: { score_exclude_globs: rules } });
+    return f.action('check-config');
+  };
+  await setRules([javaTests]);
+  const snap = await f.action('snapshot');
+  const { score_context_id: context, snapshot_id: snapshotId, score_diff_file: file, excluded_from_scoring: excluded } = snap;
+  assert.deepEqual(excluded, { files: 1, lines: 300, additions: 300, deletions: 0, paths: [java] });
+  assert.deepEqual(snap.volume_metrics, { additions: 2, deletions: 1, lines: 3, files: 2, volume: 0, multi_worktree: false,
+    attribution_warnings: [], raw: { files: 3, lines: 303, additions: 302, deletions: 1 }, excluded_from_scoring: excluded });
+  assert.equal(snapshotId, initial.snapshot_id);
+  assert.deepEqual(readFileSync(join(f.runDir, 'final-diff.patch')), fullPatch);
+  assert.deepEqual(readFileSync(join(f.runDir, 'diff-stat.txt')), fullStat);
+  const patch = readFileSync(file);
+  const statFile = join(f.runDir, 'score-diff-stat.txt');
+  const stat = readFileSync(statFile);
+  assert.equal(readGate(f.runDir).score_diff_sha256, createHash('sha256').update(patch).digest('hex'));
+  assert.match(patch.toString(), /frontend test/);
+  assert.doesNotMatch(patch.toString(), /excluded test source/);
+  const assess = () => f.assess({ snapshotId });
+  const result = await assess();
+  assert.deepEqual([result.score_diff_file, result.score_context_id, result.excluded_from_scoring], [file, context, excluded]);
+  const payload = f.mock.requests.at(-1).body.state;
+  assert.equal(payload.diff, patch.toString());
+  assert.match(payload.diff_stat, /web\.spec\.js \| \+1 -0/);
+  assert.match(payload.diff_stat, /tracked \| \+1 -1/);
+  assert.match(stat.toString(), /web\.spec\.js\s+\|\s+1 \+/);
+  assert.match(stat.toString(), /tracked\s+\|\s+2 \+-/);
+  assert.doesNotMatch(payload.diff_stat + stat.toString(), /\.java/);
+  assert.deepEqual(payload.volume_metrics, { lines: 3, files: 2, volume: 0 });
+  assert.deepEqual(payload.excluded_from_scoring, { files: 1, lines: 300, paths: [java] });
+  const record = (extra = {}) => f.action('record-score', { snapshotId, assessment: { ...result.assessment, score_context_id: context }, ...extra });
+  await record();
+  writeFileSync(file, fullPatch);
+  await assert.rejects(record(), /score-diff.patch/);
+  await assert.rejects(assess(), /score-diff.patch/);
+  unlinkSync(file);
+  await assert.rejects(record(), /score-diff.patch/);
+  await f.action('snapshot');
+  await setRules([javaTests, javaTests]);
+  assert.equal(readGate(f.runDir).score_context_id, context);
+  await setRules(['**/*_test.go']);
+  const invalidated = readGate(f.runDir);
+  for (const key of ['snapshot_id', 'assessment', 'volume_metrics', 'score_diff_sha256', 'score_context_id']) assert.ok(invalidated[key] == null);
+  await assert.rejects(assess(), /stale snapshot/);
+  assert.ok(!(await f.action('finalize')).ok);
+  const noHits = await f.action('snapshot');
+  assert.equal(noHits.snapshot_id, snapshotId);
+  assert.notEqual(noHits.score_context_id, context);
+  assert.equal(noHits.score_diff_file, join(f.runDir, 'final-diff.patch'));
+  assert.equal(noHits.excluded_from_scoring.files, 0);
+  assert.ok(!existsSync(file) && !existsSync(statFile));
+  await assert.rejects(record(), /score_context_id/);
+  await assert.rejects(record({ scoreContextId: noHits.score_context_id }), /score_context_id/);
+  await assert.rejects(record({ assessment }), /score_context_id/);
+  await assess();
+  assert.ok(!('excluded_from_scoring' in f.mock.requests.at(-1).body.state));
+  await configAction('set-gate', { gate: { assessor_provider: 'subagent' } });
+  await f.action('check-config');
+  const fallback = await assess();
+  assert.deepEqual([fallback.next_action, fallback.score_context_id, fallback.score_diff_file],
+    ['run_subagent', noHits.score_context_id, noHits.score_diff_file]);
+  await setRules([]);
+  await f.action('snapshot');
+  await assert.rejects(record(), /score_context_id/);
+  assert.equal((await record({ assessment })).decision, 'trigger');
+});
+
+test('the rule scorer distinguishes empty diffs and respects both zero cutoffs', async t => {
+  const f = await jevGate(t, { score_exclude_globs: [javaTests] });
+  f.write('tracked', 'start\n');
+  const empty = await f.action('snapshot');
+  assert.equal(empty.volume_metrics.raw.files, 0);
+  assert.equal((await f.assess({ snapshotId: empty.snapshot_id })).assessment.assessor.provider, 'typesafe');
+  writePath(f, 'src/test/java/Case.java', 'test A\n');
+  const snap = await f.action('snapshot');
+  const snapshotId = snap.snapshot_id;
+  const low = await f.assess({ snapshotId, batchId: 'batch' });
+  assert.deepEqual([low.assessed, low.next_action, low.assessment.scope, low.assessment.risk], [true, 'finalize', 0, 0]);
+  assert.deepEqual(low.assessment.assessor, { provider: 'rule', model: null, latency_ms: 0, fallback_reason: null });
+  assert.equal(readGate(f.runDir).batch_id, 'batch');
+  assert.equal((await f.action('finalize')).ok, true);
+  f.write('src/test/java/Case.java', 'changed after scoring\n');
+  assert.equal((await f.action('finalize')).ok, false);
+  f.write('src/test/java/Case.java', 'test A\n');
+  for (const [runDir, gate] of [[f.runDir, { threshold: 0 }], [join(f.root, 'floor'), { threshold: 6, high_risk_floor: 0 }]]) {
+    await configAction('set-gate', { gate });
+    await f.action('check-config', { runDir });
+    await f.action('snapshot', { runDir });
+    const high = await f.assess({ runDir, snapshotId });
+    assert.deepEqual([high.next_action, high.assessment.decision], ['run_review', 'trigger']);
+  }
+  await configAction('set-gate', { gate: { score_exclude_globs: [] } });
+  assert.deepEqual((await f.action('check-config')).config_snapshot.risk_gate.score_exclude_globs, [javaTests]);
+  assert.equal((await f.action('snapshot')).score_context_id, snap.score_context_id);
+  assert.equal((await f.assess({ snapshotId })).next_action, 'already_locked');
+  assert.equal(f.mock.requests.length, 1);
+});
+
+test('multi-worktree and attribution warnings bypass the rule scorer even if every file matches', async t => {
+  const f = await jevGate(t, { score_exclude_globs: [javaTests] });
+  f.write('tracked', 'start\n');
+  writePath(f, 'src/test/A.java', 'a\n');
+  const single = await f.action('snapshot');
+  const multi = await f.action('snapshot', { multiWorktree: true });
+  assert.notEqual(multi.score_context_id, single.score_context_id);
+  assert.equal(multi.volume_metrics.volume, 3);
+  assert.equal((await f.assess({ snapshotId: multi.snapshot_id })).assessment.assessor.provider, 'typesafe');
+  await configAction('set-gate', { gate: { score_exclude_globs: ['**/*Test.java', javaTests] } });
+  await f.action('check-config');
+  assert.equal((await f.action('snapshot')).volume_metrics.volume, 3);
+  const runDir = join(f.root, 'attribution');
+  await f.action('capture-baseline', { runDir });
+  await f.action('check-config', { runDir });
+  writePath(f, 'src/test/B.java', 'b\n');
+  const warned = await f.action('snapshot', { runDir });
+  assert.equal(warned.volume_metrics.raw.files, warned.excluded_from_scoring.files);
+  assert.equal(warned.volume_metrics.multi_worktree, false);
+  const res = await f.assess({ runDir, snapshotId: warned.snapshot_id });
+  assert.deepEqual([res.next_action, res.fallback_reason, res.score_context_id], ['run_subagent', 'attribution_warnings', warned.score_context_id]);
+  assert.equal(f.mock.requests.length, 1);
+});
+
+test('both trees drop only matching regular text and preserve the production side of a move', async t => {
+  const f = repo(t);
+  // This is Git's supported symlink checkout on systems without symlink privileges.
+  f.git('config', 'core.symlinks', 'false');
+  const dir = 'src/test/';
+  writePath(f, dir + 'link.java', '../first');
+  writePath(f, dir + 'type.java', '../target');
+  writePath(f, dir + 'modified.java', 'old\n');
+  writePath(f, 'src/main/Moved.java', 'production\n');
+  f.git('add', '.');
+  for (const file of ['link.java', 'type.java']) {
+    const oid = f.git('hash-object', '-w', dir + file).trim();
+    f.git('update-index', '--cacheinfo', '120000', oid, dir + file);
+  }
+  const removed = 'src/test/gone\t空 格.java';
+  const blob = f.git('rev-parse', ':src/test/modified.java').trim();
+  // Represent a POSIX commit in the index without checking its tab name out on NTFS.
+  f.git('config', 'core.protectNTFS', 'false');
+  f.git('update-index', '--add', '--cacheinfo', '100755', blob, removed);
+  const opaque = Buffer.from('100644 ' + blob + '\tsrc/test/opaque\xff.java\0', 'latin1');
+  runGit(['update-index', '-z', '--index-info'], f.workDir, { input: opaque });
+  f.git('commit', '-qm', 'base with links, executable and source');
+  f.git('rm', '--cached', dir + 'type.java');
+  f.write(dir + 'type.java', 'plain text now\n');
+  f.write(dir + 'link.java', '../second');
+  f.write(dir + 'modified.java', 'new\n');
+  f.git('mv', 'src/main/Moved.java', dir + 'Moved.java');
+  f.write(dir + 'binary.java', Buffer.from([0, 1, 255]));
+  f.git('init', '-q', dir + 'nested.java');
+  f.git('-C', dir + 'nested.java', '-c', 'user.name=Test', '-c', 'user.email=test@invalid.local', '-c', 'commit.gpgsign=false',
+    'commit', '-qm', 'nested', '--allow-empty');
+  await configAction('set-reviewer', { reviewer: 'audit', settings: cli });
+  await configAction('set-gate', { gate: { score_exclude_globs: [javaTests] } });
+  await f.action('check-config');
+  const before = readFileSync(join(f.workDir, '.git/index'));
+  const s = await f.action('snapshot');
+  assert.deepEqual(readFileSync(join(f.workDir, '.git/index')), before);
+  assert.deepEqual(s.excluded_from_scoring, { files: 4, lines: 5, additions: 2, deletions: 3,
+    paths: [dir + 'Moved.java', removed, dir + 'modified.java', '"src/test/opaque\\377.java"'] });
+  assert.equal(s.volume_metrics.files, 5);
+  const patch = readFileSync(s.score_diff_file, 'utf8');
+  assert.match(patch, /a\/src\/main\/Moved.java b\/src\/main\/Moved.java\ndeleted file mode/);
+  assert.match(patch, /GIT binary patch/);
+  assert.match(patch, /\+\.\.\/second/);
+  assert.match(patch, /\+plain text now/);
+  assert.match(patch, /\+Subproject commit/);
+  assert.doesNotMatch(patch, /b\/src\/test\/(?:modified|Moved).java/);
+});
 
 async function jevGate(t, gate = {}) {
   const f = repo(t);

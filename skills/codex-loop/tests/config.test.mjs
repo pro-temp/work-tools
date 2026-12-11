@@ -4,8 +4,34 @@ import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { configAction, configPath, DEFAULT_MAX_CONCURRENCY, defaultGate, readConfig, selectedReviewer } from '../scripts/lib/config.mjs';
 import { gateAction } from '../scripts/lib/gate.mjs';
+import { compileScoreGlob } from '../scripts/lib/score-globs.mjs';
 import { readDshPatches } from '../scripts/lib/adapters/dsh-headless.mjs';
 import { cli, mockJev, profilePatch, temporary } from './fixture.mjs';
+
+test('score exclusions require a POSIX directory or filename anchor', async t => {
+  temporary(t);
+  const set = rules => configAction('set-gate', { gate: { score_exclude_globs: rules } });
+  for (const rules of [null, 'tests/**', {}, [1], ...['', ' ', 'src/te st/*.java', 'x\0y', 'src\\test', '/tests/**',
+    'C:/tests/**', 'c:tests/**', './tests/*', '**/../tests/*', 'tests//*.go', 'tests/', '*', '**', '**/*', '**/*.*',
+    '*.java', '**/*.java', '*/**', '?*/**/?.java', '**/.*', '**/*..java'].map(rule => [rule])]) {
+    await assert.rejects(set(rules), /score_exclude_globs/);
+  }
+  const rules = ['**/src/test/**/*.java', '**/*.Tests/**/*.cs', '**/*.Tests.cs', '**/*_test.go', '*Test.java', 'tests/**', 'q?/A+(1).js', 'constructor'];
+  await set(rules);
+  assert.deepEqual((await configAction('show', {})).risk_gate.score_exclude_globs, rules);
+  const [java, cs, csFile, go, name, tests, question, literal] = rules.map(compileScoreGlob);
+  for (const path of ['src/test/A.java', 'src/test/java/A.java', 'orders/src/test/java/A.java']) assert.ok(java.test(path));
+  for (const path of ['Src/test/A.java', 'prefixsrc/test/A.java', 'src/test/A.JAVA', 'src/test/A.java\n']) assert.ok(!java.test(path));
+  assert.ok(cs.test('Orders.Tests/sub/审查.cs') && !cs.test('OrdersXTests/main.cs'));
+  assert.ok(csFile.test('orders/OrderService.Tests.cs') && !csFile.test('orders/OrderService.cs'));
+  assert.ok(go.test('module/handlers_test.go') && !go.test('test.go'));
+  assert.ok(name.test('ATest.java') && !name.test('src/ATest.java'));
+  assert.ok(tests.test('tests/a/b.js'));
+  assert.ok(question.test('q验/A+(1).js') && !question.test('q//A+(1).js'));
+  assert.ok(literal.test('constructor'));
+  await set([]);
+  assert.deepEqual(readConfig().risk_gate.score_exclude_globs, []);
+});
 
 test('Jev is opt-in, validated on disk, redacted in show and diagnosed offline', async t => {
   temporary(t);

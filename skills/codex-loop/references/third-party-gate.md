@@ -34,7 +34,11 @@
 - **MCP 适配器**：配置 `adapter: "mcp"`、`server_name`、`tool_name`。runner 返回 `adapter_handled_by_coordinator: true` 与提示后，主控只读调用该工具，再通过 `record-review` 绑定本轮快照 ID 与指纹（工具故障也登记 `INCONCLUSIVE`）。未接线的审查者可保存为 `enabled: false`。
 - **内置 DSH 适配器**：配置、模型同步与诊断见 [DSH 配置与诊断](adapters/dsh.md)。
 
-**可选 Jev 快筛**。在 `risk_gate` 设置以下字段。显式启用后，`assess` 会把目标与验收、快照 ID、规模、统计和净 diff 发往指定端点。[TypeSafe API 契约](https://api.typesafe.ai/redoc)
+**评分排除规则**。`risk_gate.score_exclude_globs` 省略或为 `[]` 时所有改动参与评分，包括前端测试脚本。规则按仓库根目录匹配，区分大小写，使用 POSIX 分隔符。用户提出“排除后端/Java 测试类出评分”时，先 `show` 查看现有数组，按项目技术栈合并用户授权的规则。Java/Kotlin 用 `**/src/test/**/*.java`、`**/src/test/**/*.kt`，C# 用 `**/*.Tests/**/*.cs`，Go 用 `**/*_test.go`。避免用缺少目录锚点的 `**/*Test*.java` 误排业务类。
+
+用 `./config-codex-loop.ps1 -Action set-gate -ScoreExcludeGlobs $rules` 保存合并后的数组。用户要求清空时传 `-ScoreExcludeGlobs @()`，省略参数则保留现值。设置后运行 `doctor`。未锁门禁在 `check-config` 发现规则变更后须重新 `snapshot`，已锁门禁沿用锁定规则。
+
+**可选 Jev 快筛**。在 `risk_gate` 设置以下字段。显式启用后，`assess` 会把目标与验收、快照 ID、评分规模、评分统计和评分补丁发往指定端点。[TypeSafe API 契约](https://api.typesafe.ai/redoc)
 
 | 字段 | 取值与默认值 |
 | --- | --- |
@@ -57,6 +61,8 @@ $s = ./gate-codex-loop.ps1 -Action snapshot -WorkDir $work -RunDir $run | Conver
 
 快照用私有 Git 索引重放首轮基线并与当前工作区比对（排除 RunDir 本身）；若存在 `attribution_warnings`（旧基线既有未跟踪文件、缺失基线或嵌套子仓未提交变更），主控须核实影响，无法归属时评分标 `inconclusive`。`snapshot_id` 为净补丁及归属信息的 SHA-256。
 
+命中规则的普通文本文件从评分补丁、统计和 `volume` 中扣除。二进制、符号链接、子模块和类型变化仍计分。命中时评分材料为 `score-diff.patch` 和 `score-diff-stat.txt`。正式独审读取完整的 `final-diff.patch`、`diff-stat.txt`，改动被排除文件也会让旧 PASS 失效。
+
 | 维度 | 分值依据 |
 | --- | --- |
 | `volume` 0–3（脚本计算） | 增删合计 ≤20 行且 ≤2 路径为 0；≤80 且 ≤4 为 1；≤250 且 ≤10 为 2；其余或多 worktree 为 3。二进制计路径。 |
@@ -70,14 +76,15 @@ $result = ./gate-codex-loop.ps1 -Action assess -RunDir $run -WorkDir $work -Snap
 ```
 
 - `run_review` 送独审，`finalize` 终检。`already_locked` 沿用已锁定门禁，按已有回执与剩余轮次续办。快照过期、补丁被改写或请求期间账本漂移会报错，重新核对现场。
-- `run_subagent` 按下方协议实查并记分。尚未启用 Jev、缺密钥、归属警告、非图片二进制、超出预算或接口故障都走此路径。文本 diff 完整发送，图片补丁保留省略标记。本地仅检查最终 JSON 请求体的 32 MiB 上限。服务端计算 token 窗口，HTTP 400 正文中的 `detail.error_type` 为 `max_tokens_exceeded` 时与本地超限同记 `context_budget_exceeded`。其余 400 记 `http_error`。[TypeSafe 请求限制与错误](https://docs.typesafe.ai/api/errors)
+- 单工作树中，整份非空改动均命中排除且归属明确时，脚本直接按规则记范围和风险为零。总分阈值或风险下限为零仍触发独审。真正空改动、多工作树与归属警告沿用常规流程。
+- `run_subagent` 按下方协议实查并记分。需要模型评分时，尚未启用 Jev、缺密钥、归属警告、非图片二进制、超出预算或接口故障都走此路径。Jev 收到评分口径的文本 diff，命中排除时还收到排除文件数、行数与路径。图片补丁保留省略标记。本地检查最终 JSON 请求体的 32 MiB 上限。服务端计算 token 窗口，HTTP 400 正文中的 `detail.error_type` 为 `max_tokens_exceeded` 时与本地超限同记 `context_budget_exceeded`。其余 400 记 `http_error`。[TypeSafe 请求限制与错误](https://docs.typesafe.ai/api/errors)
 - Jev 分别选择范围与风险档位，取两题置信度的较小值。低于 0.55 记低，0.55 至不足 0.80 记中，达到 0.80 记高。缺调用方上下文概率 ≥0.6、所选风险低于下限但高危档合计概率 ≥0.35、总分未达阈值但所选风险达到下限，这三种情况优先回退实查。
 - 通过上述三项检查后，总分达到阈值即触发独审。总分恰差一分且置信度低时回退实查，其余低于阈值的结果直接记 `skipped_low`。
 
-**只读子代理评分协议**：主控创建干净、只读的独立子代理（使用配置的 `assessor_model`）。**只提供目标、验收条件、快照、净 Diff、规模统计、归属警告与源码读权限；严格隔离本轮讨论、原审结论、主控倾向与候选评分。**
+**只读子代理评分协议**：主控创建干净、只读的独立子代理（使用配置的 `assessor_model`）。**只提供目标、验收条件、快照 ID、评分补丁、评分规模、排除摘要、归属警告与源码读权限；严格隔离本轮讨论、原审结论、主控倾向与候选评分。** 若 `assess` 返回 `score_diff_file`，读取该文件并保留同一次派发的 `score_context_id`，否则读取 `final-diff.patch`。
 
 ```text
-只读核对快照 <snapshot_id>，目标 <目标>，验收 <条件>。阅读随附的净 diff、统计、归属警告及受影响调用方。
+只读核对快照 <snapshot_id>，目标 <目标>，验收 <条件>。阅读随附的评分补丁、统计、归属警告及受影响调用方。
 仅做只读源码静态核查，不要运行测试脚本、构建或验证命令；Windows 使用 rg 必须显式传入搜索路径（如 .），避免挂起。
 按评分表独立评 scope (0–3) 与 risk (0–4)，标明真实执行路径的 file:line、调用方及可达后果。
 只输出 JSON：{"scope":0-3,"risk":0-4,"confidence":"high|medium|low","inconclusive":false,"rationale":"...","watch_points":[...]}。仅在已定位高风险路径时附带 high_risk_path_evidence 字段（填真实 file:line 与调用链，未定位时省略）。无法判断时设 inconclusive:true 并写明缺失事实。规模与总分由脚本计算。
@@ -91,7 +98,7 @@ $sw = [Diagnostics.Stopwatch]::StartNew()
 $sw.Stop()
 $a = $assessmentJson | ConvertFrom-Json -AsHashtable
 $a.assessor = @{ provider = 'subagent'; model = $actualModel; latency_ms = [int64]$sw.ElapsedMilliseconds; fallback_reason = $result.fallback_reason }
-./gate-codex-loop.ps1 -Action record-score -RunDir $run -SnapshotId $s.snapshot_id -AssessmentJson (ConvertTo-Json $a -Compress -Depth 6)
+./gate-codex-loop.ps1 -Action record-score -RunDir $run -SnapshotId $s.snapshot_id -ScoreContextId $result.score_context_id -AssessmentJson (ConvertTo-Json $a -Compress -Depth 6)
 ```
 
 手工 `record-score` 的总分为 `volume + scope + risk`，默认总分 ≥6 或实际执行路径 `risk` ≥3 触发独审（单凭风险下限触发必须带 `high_risk_path_evidence`）。无法得出结论、单凭风险下限缺路径证据，或未锁定时低置信度且落入临界区（`max(总分-阈值, 风险-下限)` ∈ `[-1, +1]`）时，按账本交用户裁决。低于双线记 `skipped_low`。一旦触发锁定，后续降分仍须独审。

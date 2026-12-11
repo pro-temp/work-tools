@@ -8,6 +8,7 @@ param(
     [string]$WorkDir,
     [switch]$MultiWorktree,
     [string]$SnapshotId,
+    [string]$ScoreContextId,
     [string]$Task,
     [string]$AssessmentJson,
     [string]$ReviewJson,
@@ -17,7 +18,8 @@ param(
     [string]$Reason
 )
 $ErrorActionPreference = 'Stop'
-$payload = @{ runDir = $RunDir; batchId = $BatchId; workDir = $WorkDir; multiWorktree = [bool]$MultiWorktree; snapshotId = $SnapshotId; reason = $Reason }
+$payload = @{ runDir = $RunDir; batchId = $BatchId; workDir = $WorkDir; multiWorktree = [bool]$MultiWorktree
+    snapshotId = $SnapshotId; scoreContextId = $ScoreContextId; reason = $Reason }
 if ($Reviewer) { $payload.reviewer = $Reviewer }
 if ($PSBoundParameters.ContainsKey('Task')) { $payload.task = $Task }
 if ($Model) { $payload.model = $Model }

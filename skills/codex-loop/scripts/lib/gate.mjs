@@ -1,9 +1,10 @@
-import { dirname, join } from 'node:path';
+import { rmSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { getAdapter } from './adapters/index.mjs';
 import { configPath, defaultGate, defaultJevModel, inRange, jevKeySource, readConfig, selectedReviewer } from './config.mjs';
 import { isMainModule, writeFileAtomic } from './slots.mjs';
 import { jsonCli, nonblank, readOptional, withFileLock, writeJson } from './review-io.mjs';
-import { captureBaseline, computeSnapshot, readVerifiedPatch, workspaceChange } from './review-snapshot.mjs';
+import { captureBaseline, computeSnapshot, readVerifiedPatch, sha256, workspaceChange } from './review-snapshot.mjs';
 import { assessJev, isCount, isProbability } from './typesafe-jev.mjs';
 import { inconclusive, normalizeReceipt } from './review-receipt.mjs';
 
@@ -46,6 +47,7 @@ function checkConfig(runDir, state, batchId = null) {
   const metadata = id === null ? null : getAdapter(reviewer.adapter).resolveMetadata(reviewer, ctx);
   const gate = config.risk_gate;
   const risk_gate = Object.fromEntries(Object.keys(defaultGate).map(key => [key, gate[key]]));
+  if (gate.score_exclude_globs?.length) risk_gate.score_exclude_globs = [...new Set(gate.score_exclude_globs)].sort();
   for (const key of ['assessor_provider', 'jev_model', 'jev_long_context']) {
     if (key in gate) risk_gate[key] = gate[key];
   }
@@ -66,6 +68,13 @@ function checkConfig(runDir, state, batchId = null) {
   if (runDir) {
     const next = state || { schema_version: 1, batch_id: batchId, snapshot_id: null, volume_metrics: null, assessment: null,
       gate_locked: false, third_party_reviews: [], final_status: 'pending_score', final_reason: '' };
+    if (JSON.stringify(next.config_snapshot?.risk_gate.score_exclude_globs) !== JSON.stringify(risk_gate.score_exclude_globs)) {
+      if (next.volume_metrics?.multi_worktree) next.multi_worktree = true;
+      next.snapshot_id = null;
+      next.volume_metrics = null;
+      delete next.score_context_id;
+      delete next.score_diff_sha256;
+    }
     if (skip || JSON.stringify(next.config_snapshot) !== JSON.stringify(config_snapshot)) {
       next.final_status = skip ? 'skipped_unconfigured' : 'pending_score';
       next.final_reason = skip ? (!config.risk_gate.enabled ? 'risk_gate disabled' : 'No enabled reviewer') : 'Awaiting risk assessment';
@@ -77,23 +86,47 @@ function checkConfig(runDir, state, batchId = null) {
   return { should_skip: skip, reason: skip ? 'skipped_unconfigured' : 'configured', config_snapshot };
 }
 
+function scoreContext(state, runDir) {
+  if (!state.score_context_id) return {};
+  const excluded_from_scoring = state.volume_metrics.excluded_from_scoring;
+  return { score_context_id: state.score_context_id, excluded_from_scoring,
+    score_diff_file: resolve(runDir, excluded_from_scoring.files ? 'score-diff.patch' : 'final-diff.patch') };
+}
+
 function snapshot(state, { workDir, runDir, multiWorktree }) {
-  const result = computeSnapshot(workDir, runDir, multiWorktree || state.volume_metrics?.multi_worktree, state.baseline_head);
+  const globs = state.config_snapshot.risk_gate.score_exclude_globs;
+  const joint = multiWorktree || state.volume_metrics?.multi_worktree || state.multi_worktree;
+  const result = computeSnapshot(workDir, runDir, joint, state.baseline_head, globs);
   const { snapshot_id, volume_metrics } = result;
+  delete state.multi_worktree; // A rule refresh preserves this flag only until metrics have been rebuilt.
   writeFileAtomic(join(runDir, 'final-diff.patch'), result.patch);
   writeFileAtomic(join(runDir, 'diff-stat.txt'), [result.stat, ...volume_metrics.attribution_warnings].join('\n'));
-  if (snapshot_id !== state.snapshot_id || volume_metrics.volume !== state.volume_metrics?.volume) {
+  const previousContext = state.score_context_id;
+  const scoreFile = join(runDir, 'score-diff.patch');
+  const statFile = join(runDir, 'score-diff-stat.txt');
+  if (result.scorePatch) {
+    writeFileAtomic(scoreFile, result.scorePatch);
+    writeFileAtomic(statFile, result.scoreStat);
+  } else {
+    rmSync(scoreFile, { force: true });
+    rmSync(statFile, { force: true });
+  }
+  if (globs) {
+    state.score_diff_sha256 = result.scorePatch ? sha256(result.scorePatch) : snapshot_id;
+    state.score_context_id = sha256(JSON.stringify([snapshot_id, globs, volume_metrics.multi_worktree, state.score_diff_sha256]));
+  }
+  if (snapshot_id !== state.snapshot_id || volume_metrics.volume !== state.volume_metrics?.volume || state.score_context_id !== previousContext) {
     state.final_status = state.gate_locked ? 'pending_review' : 'pending_score';
     state.final_reason = 'New snapshot requires assessment or review';
     state.assessment = null;
   }
   Object.assign(state, { snapshot_id, volume_metrics, baseline_head: result.baseline_head });
   saveGate(runDir, state);
-  return { snapshot_id, volume_metrics, attribution_warnings: volume_metrics.attribution_warnings };
+  return { snapshot_id, volume_metrics, attribution_warnings: volume_metrics.attribution_warnings, ...scoreContext(state, runDir) };
 }
 
 function assessorMetadata(a) {
-  if (!['subagent', 'typesafe'].includes(a?.provider)) throw new Error('Invalid assessor.provider');
+  if (!['subagent', 'typesafe', 'rule'].includes(a?.provider)) throw new Error('Invalid assessor.provider');
   const meta = { provider: a.provider };
   for (const key of ['model', 'response_model', 'fallback_reason']) {
     if (!(key in a)) continue;
@@ -143,7 +176,7 @@ function score(state, input, options = {}) {
   if (a.inconclusive) decision = 'needs_user';
   else if (state.gate_locked) decision = 'trigger';
   else if (a.confidence === 'low' && borderline && options.jevPolicy !== true) decision = 'needs_user';
-  else if (total_score >= threshold) decision = 'trigger';
+  else if (total_score >= threshold || (options.rulePolicy && high_risk_floor === 0)) decision = 'trigger';
   else if (atFloor) decision = nonblank(a.high_risk_path_evidence) ? 'trigger' : 'needs_user';
   else decision = 'skip_low';
   state.assessment = { snapshot_id: state.snapshot_id, volume, scope: a.scope, risk: a.risk, confidence: a.confidence,
@@ -181,20 +214,54 @@ function patchStat(patch) {
   }).join('\n');
 }
 
+function verifiedScoringPatch(state, runDir) {
+  const full = readVerifiedPatch(runDir, state.snapshot_id);
+  if (!state.score_context_id) return full;
+  const projected = readOptional(join(runDir, 'score-diff.patch'));
+  const digest = projected === null ? state.snapshot_id : sha256(projected);
+  if (digest !== state.score_diff_sha256) throw new Error('Stale or missing score-diff.patch; take a new snapshot');
+  return projected ?? full;
+}
+
+function recordScore(state, input) {
+  const ids = [input.scoreContextId, input.assessment?.score_context_id].filter(id => id != null && id !== '');
+  if ((state.score_context_id && !ids.length) || ids.some(id => id !== state.score_context_id)) {
+    throw new Error('Missing or stale score_context_id; assess the current snapshot');
+  }
+  if (state.score_context_id) verifiedScoringPatch(state, input.runDir);
+  return score(state, input);
+}
+
+function finishAssessment(state, input, batchId, options) {
+  if (batchId) state.batch_id = batchId;
+  const assessment = score(state, input, options);
+  return { ok: true, assessed: true, next_action: assessment.decision === 'trigger' ? 'run_review' : 'finalize', assessment };
+}
+
 function prepareAssessment(state, input, batchId) {
   const { runDir, snapshotId, task } = input;
   requireScorableGate(state);
   if (!snapshotId || snapshotId !== state.snapshot_id) throw new Error('Missing or stale snapshot for assess');
   if (['closed_by_user', 'passed'].includes(state.final_status)) throw new Error('Snapshot is already finalized: ' + state.final_status);
-  const patch = readVerifiedPatch(runDir, snapshotId);
-  if (state.gate_locked) return { ok: true, assessed: false, next_action: 'already_locked', snapshot_id: snapshotId, reason: 'gate_locked' };
+  if (state.gate_locked) {
+    readVerifiedPatch(runDir, snapshotId);
+    return { ok: true, assessed: false, next_action: 'already_locked', snapshot_id: snapshotId, reason: 'gate_locked' };
+  }
   const config = readConfig();
   if (!config.risk_gate.enabled || selectedReviewer(config) === null) throw new Error('Risk gate is unconfigured or disabled');
+  const patch = verifiedScoringPatch(state, runDir);
+  const metrics = state.volume_metrics;
+  if (metrics.attribution_warnings.length) return subagentFallback(snapshotId, 'attribution_warnings');
+  if (metrics.raw?.files > 0 && metrics.excluded_from_scoring.files === metrics.raw.files && metrics.files === 0 && !metrics.multi_worktree) {
+    const assessment = { scope: 0, risk: 0, confidence: 'high', inconclusive: false,
+      rationale: '所有变更均为评分规则排除的普通文本文件。', watch_points: ['正式独审仍覆盖完整补丁'],
+      assessor: { provider: 'rule', model: null, latency_ms: 0, fallback_reason: null } };
+    return finishAssessment(state, { ...input, assessment }, batchId, { rulePolicy: true });
+  }
   const pinned = state.config_snapshot.risk_gate;
   if (pinned.assessor_provider !== 'typesafe' || config.risk_gate.assessor_provider !== 'typesafe') return subagentFallback(snapshotId, 'provider_not_enabled');
   const source = jevKeySource(config.risk_gate);
   if (!source) return subagentFallback(snapshotId, 'missing_api_key');
-  if (state.volume_metrics.attribution_warnings.length) return subagentFallback(snapshotId, 'attribution_warnings');
   if (!nonblank(task)) throw new Error('Task must include the goal and acceptance criteria');
   const apiKey = source === 'config' ? config.risk_gate.jev_api_key : process.env.TYPESAFE_API_KEY;
   return { state, gate: { ...config.risk_gate, ...pinned }, apiKey, task, patch, stat: patchStat(patch), batchId };
@@ -208,10 +275,8 @@ async function commitAssessment(input, prepared) {
     const current = readGate(runDir);
     // Compare the complete ledger, including batch, snapshot, volume, settings, status and timestamp.
     if (JSON.stringify(current) !== JSON.stringify(prepared.state)) throw new Error('Gate changed during assess; the Jev score was discarded');
-    readVerifiedPatch(runDir, current.snapshot_id);
-    if (prepared.batchId && !current.batch_id) current.batch_id = prepared.batchId;
-    const assessment = score(current, { ...input, assessment: result.assessment }, { jevPolicy: true });
-    return { ok: true, assessed: true, next_action: assessment.decision === 'trigger' ? 'run_review' : 'finalize', assessment };
+    verifiedScoringPatch(current, runDir);
+    return finishAssessment(current, { ...input, assessment: result.assessment }, prepared.batchId, { jevPolicy: true });
   });
 }
 
@@ -315,7 +380,7 @@ export async function gateAction(action, input) {
     if (batchId && state?.batch_id && state.batch_id !== batchId) {
       throw new Error(`BatchId conflict: gate-state.json belongs to "${state.batch_id}", received "${batchId}"`);
     }
-    if (action === 'assess' && state) return prepareAssessment(state, input, batchId);
+    if (action === 'assess' && state) return { prepared: prepareAssessment(state, input, batchId), context: scoreContext(state, runDir) };
     const newBinding = state && batchId && !state.batch_id;
     if (newBinding) state.batch_id = batchId;
     if (action === 'capture-baseline') {
@@ -352,12 +417,15 @@ export async function gateAction(action, input) {
       case 'snapshot':
       case 'record-score':
         requireScorableGate(state);
-        return action === 'snapshot' ? snapshot(state, input) : score(state, input);
+        return action === 'snapshot' ? snapshot(state, input) : recordScore(state, input);
       case 'record-review': return recordExternal(state, input);
       default: throw new Error(`Unknown gate action: ${action}`);
     }
   });
-  if (action === 'assess' && !result.next_action) return commitAssessment(input, result);
+  if (action === 'assess') {
+    const { prepared, context } = result;
+    return { ...(prepared.next_action ? prepared : await commitAssessment(input, prepared)), ...context };
+  }
   return result;
 }
 

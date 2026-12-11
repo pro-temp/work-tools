@@ -105,9 +105,11 @@ description: >-
 产生代码改动的闭环在双方验收并跑通检查后完成[第三方门禁](references/third-party-gate.md)。纯方案、纯只读审查与配置管理直接交付。
 
 - `check-config` 纯查询省略 `-RunDir`，单任务建账加 `-RunDir $run`，`should_skip: true` 免审。多 worktree 在主仓集成前用共享目录执行 `check-config -RunDir $batchRun -BatchId $batch` 与 `capture-baseline`，联合验证后统一 `snapshot -MultiWorktree`。
-- 快照后执行 `assess`，按 `next_action` 续办。`run_subagent` 交干净只读子代理评分并 `record-score`。触发独审时送当前快照，按门禁协议处理回执，交付前须通过 `finalize -RunDir $run -WorkDir $work`。
+- 快照后执行 `assess`，按 `next_action` 续办。`run_subagent` 交干净只读子代理评分。有 `score_diff_file` 时读取该评分补丁，记分时将派发时的 `score_context_id` 原样回传给 `record-score -ScoreContextId`。触发独审时送完整快照，交付前须通过 `finalize -RunDir $run -WorkDir $work`。
 - 交付说明实际改动、已跑检查、关键自主决定与真实未验证项。UI 状态标签用 2–4 字直述状态；摘要含 `desktop_url` 时附完整 URI 供用户接手。
 
 ## 本地配置管理
 
 通过 [config-codex-loop.ps1](scripts/config-codex-loop.ps1) 管理 `~/.config/codex-loop/config.json`（可用 `CODEX_LOOP_CONFIG` 指定）。先 `-Action show` 定位，再按授权修改对应配置（`set-concurrency`、`set-gate`、`set-reviewer`、`set-default`、`enable-reviewer`、`disable-reviewer`），最后用 `-Action doctor` 核验。
+
+用户说“排除后端测试类出评分”时，先 `show`，按项目实际语言合并 `risk_gate.score_exclude_globs`。Java/Kotlin 用 `**/src/test/**/*.java`、`**/src/test/**/*.kt`，C# 用 `**/*.Tests/**/*.cs`，Go 用 `**/*_test.go`。前端测试脚本默认参与评分。避免用 `**/*Test*.java` 误排业务类。按授权执行 `set-gate -ScoreExcludeGlobs $rules`；用户说“清空评分排除规则”时传 `-ScoreExcludeGlobs @()`（JSON 为 `[]`），再用 `doctor` 核验。

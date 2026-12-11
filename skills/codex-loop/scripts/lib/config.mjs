@@ -1,6 +1,7 @@
 import { unlinkSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { getAdapter, validateReviewer } from './adapters/index.mjs';
+import { validScoreGlob } from './score-globs.mjs';
 import { configPath, DEFAULT_MAX_CONCURRENCY, isMainModule } from './slots.mjs';
 import { jsonCli, nonblank, readOptional, withFileLock, writeJson } from './review-io.mjs';
 
@@ -33,7 +34,11 @@ function validateConfig(value) {
     check(Number.isInteger(value.max_concurrency) && value.max_concurrency >= 1, 'Invalid max_concurrency (integer >= 1)');
   }
   const gate = value.risk_gate;
-  fields(gate, [...Object.keys(defaultGate), ...jevFields], 'risk_gate');
+  fields(gate, [...Object.keys(defaultGate), ...jevFields, 'score_exclude_globs'], 'risk_gate');
+  if ('score_exclude_globs' in gate) {
+    check(Array.isArray(gate.score_exclude_globs) && gate.score_exclude_globs.every(validScoreGlob),
+      'Invalid score_exclude_globs: use an array of relative POSIX globs anchored to a directory or a filename stem');
+  }
   check(typeof gate.enabled === 'boolean' && inRange(gate.threshold, 10) && inRange(gate.high_risk_floor, 4)
     && nonblank(gate.assessor_model), 'Invalid risk_gate (enabled, threshold 0–10, high_risk_floor 0–4, assessor_model)');
   if ('assessor_provider' in gate) check(['subagent', 'typesafe'].includes(gate.assessor_provider), 'Invalid assessor_provider');

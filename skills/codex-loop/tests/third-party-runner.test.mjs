@@ -365,6 +365,7 @@ test('MCP handoff pins snapshot and fingerprint; no parallel handoff or stale re
   assert.doesNotMatch(handoff.prompt, /pwsh|Get-ChildItem|Select-String/);
   assert.ok(!handoff.prompt.includes(assessment.rationale) && !handoff.prompt.includes(assessment.watch_points[0]));
   await assert.rejects(runThirdParty(f), /outstanding MCP/);
+  await assert.rejects(f.action('assess', { snapshotId: f.snapshotId }), /outstanding MCP/);
   await assert.rejects(f.action('record-review', { snapshotId: 'old', review: pass }), /snapshot/);
   const prior = { ...change, findings: [{ severity: 'advisory', issue: 'naming' }, ...change.findings] };
   const review = await f.action('record-review', { snapshotId: f.snapshotId, review: prior });

@@ -10,6 +10,7 @@ param(
     [int]$Threshold,
     [int]$HighRiskFloor,
     [string]$AssessorModel,
+    [string[]]$ScoreExcludeGlobs,
     [ValidateSet('subagent', 'typesafe')][string]$AssessorProvider,
     [string]$JevModel,
     [string]$JevEndpoint,
@@ -19,7 +20,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $gate = @{}
 $fields = @{ Enabled = 'enabled'; Threshold = 'threshold'; HighRiskFloor = 'high_risk_floor'; AssessorModel = 'assessor_model'
-    AssessorProvider = 'assessor_provider'; JevModel = 'jev_model'; JevEndpoint = 'jev_endpoint'
+    ScoreExcludeGlobs = 'score_exclude_globs'; AssessorProvider = 'assessor_provider'; JevModel = 'jev_model'; JevEndpoint = 'jev_endpoint'
     JevTimeoutSec = 'jev_timeout_sec'; JevLongContext = 'jev_long_context' }
 foreach ($field in $fields.GetEnumerator()) {
     if ($PSBoundParameters.ContainsKey($field.Key)) { $gate[$field.Value] = $PSBoundParameters[$field.Key] }

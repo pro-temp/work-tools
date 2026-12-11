@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { runInNewContext } from 'node:vm';
 import { discoverRuns, readRawFile, readRunDetail } from '../sidecars/viewer/parser.mjs';
 
 function fixture(t) {
@@ -36,6 +37,44 @@ function writeSubtask(dir, batchId, subtaskId, conversationId) {
 }
 
 const review = { round: 1, reviewer: 'audit', snapshot_id: 'merged', verdict: 'pass', summary: 'verified', findings: [] };
+
+// Run the shipped panel's first poll with its sidecar responses and capture the HTML it renders.
+async function renderHeader(detail) {
+  const elements = new Map();
+  const getElementById = id => {
+    if (!elements.has(id)) elements.set(id, { addEventListener() {}, contains: () => false,
+      querySelectorAll: () => [], querySelector: selector => getElementById(selector.slice(1)) });
+    return elements.get(id);
+  };
+  const document = { getElementById, addEventListener() {}, documentElement: { scrollHeight: 0 } };
+  const fetch = async path => ({ ok: true, json: () => path === '/api/runs' ? { runs: [detail.run] } : detail });
+  const app = readFileSync(new URL('../sidecars/viewer/app.js', import.meta.url), 'utf8');
+  runInNewContext(app, { document, window: { sidecar: { fetch }, scrollTo() {} }, location: { search: '' },
+    URLSearchParams, clearInterval, clearTimeout, setTimeout() {} });
+  await new Promise(resolve => setImmediate(resolve));
+  return getElementById('run-header-slot').innerHTML;
+}
+
+test('gate detail renders rule scores, counts and escaped paths only when files were excluded', async t => {
+  const f = fixture(t);
+  const excluded = { files: 2, lines: 12, additions: 9, deletions: 3, paths: ['tests/A&B.java', 'tests/Q".java'] };
+  const state = writeGate(f.run, { final_status: 'skipped_low', third_party_reviews: [],
+    assessment: { scope: 0, risk: 0, total_score: 0, assessor: { provider: 'rule', model: null, latency_ms: 0 } },
+    volume_metrics: { volume: 0, excluded_from_scoring: { ...excluded, unrelated: true } } });
+  const entry = f.discover();
+  const detail = await readRunDetail(entry);
+  assert.equal(detail.run.gate.assessor.provider, 'rule');
+  assert.deepEqual(detail.run.gate.excluded_from_scoring, excluded);
+  const html = await renderHeader(detail);
+  assert.match(html, /评分：规则跳过/);
+  assert.ok(html.includes('title="tests/A&amp;B.java\ntests/Q&quot;.java">已排除 2 文件（+9/-3）'));
+  state.volume_metrics.excluded_from_scoring = { files: 0, lines: 0, additions: 0, deletions: 0, paths: [] };
+  state.assessment.assessor = { provider: 'subagent', model: 'flash' };
+  f.write('gate-state.json', state);
+  const zero = await renderHeader(await readRunDetail(entry));
+  assert.match(zero, /评分：子代理/);
+  assert.doesNotMatch(zero, /已排除|规则跳过/);
+});
 
 function writeGate(dir, fields = {}) {
   mkdirSync(dir, { recursive: true });

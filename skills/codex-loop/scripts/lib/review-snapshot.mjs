@@ -1,8 +1,10 @@
 import { createHash } from 'node:crypto';
+import { isUtf8 } from 'node:buffer';
 import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync } from 'node:fs';
 import { delimiter, isAbsolute, join, posix, relative, sep } from 'node:path';
 import { git, quoteGitAlternateDir } from './worktree.mjs';
 import { readOptional } from './review-io.mjs';
+import { compileScoreGlob } from './score-globs.mjs';
 import { writeFileAtomic } from './slots.mjs';
 
 const diffFlags = ['--no-renames', '--no-ext-diff', '--no-textconv', '--no-color', '--ignore-submodules=none'];
@@ -80,7 +82,51 @@ function gitlinks(records, root) {
     .filter((name) => existsSync(join(root, name, '.git')) && lstatSync(join(root, name)).isDirectory());
 }
 
-export function computeSnapshot(workDir, runDir, multiWorktree = false, originalHead) {
+// Git -z paths are opaque bytes. Use latin1 keys to join raw modes to numstat
+// and to feed the exact path bytes back to update-index, including embedded tabs.
+function regularPaths(raw) {
+  const fields = raw.toString('latin1').split('\0');
+  const regular = new Set();
+  for (let i = 0; i < fields.length - 1; i += 2) {
+    if (/^:(?:000000|100644|100755) (?:000000|100644|100755) /.test(fields[i])) regular.add(fields[i + 1]);
+  }
+  return regular;
+}
+
+function lineCounts(rows) {
+  let additions = 0;
+  let deletions = 0;
+  for (const { added, removed } of rows) {
+    if (added !== '-') { additions += Number(added); deletions += Number(removed); }
+  }
+  return { additions, deletions, lines: additions + deletions, files: rows.length };
+}
+
+function excludedTextRows(rows, rawModes, globs) {
+  const regular = regularPaths(rawModes);
+  const patterns = globs.map(compileScoreGlob);
+  const excluded = [];
+  let bytePatterns;
+  for (const row of rows) {
+    if (row.added === '-' || !regular.has(row.path)) continue;
+    const bytes = Buffer.from(row.path, 'latin1');
+    let label;
+    if (isUtf8(bytes)) {
+      label = bytes.toString();
+      if (!patterns.some(re => re.test(label))) continue;
+    } else {
+      // POSIX permits non-UTF-8 names. Match their original bytes and use Git-style
+      // octal quoting for the JSON handoff so two different names stay distinct.
+      bytePatterns ??= globs.map(glob => compileScoreGlob(Buffer.from(glob).toString('latin1')));
+      if (!bytePatterns.some(re => re.test(row.path))) continue;
+      label = '"' + row.path.replace(/[\x00-\x1f"\\\x7f-\xff]/g, c => '\\' + c.charCodeAt(0).toString(8).padStart(3, '0')) + '"';
+    }
+    excluded.push({ ...row, label });
+  }
+  return excluded;
+}
+
+export function computeSnapshot(workDir, runDir, multiWorktree = false, originalHead, scoreGlobs = []) {
   const [top, index, realObjects, head] = revParseWithHead(workDir, [
     '--path-format=absolute', '--show-toplevel', '--git-path', 'index', '--git-path', 'objects',
   ]);
@@ -154,21 +200,40 @@ export function computeSnapshot(workDir, runDir, multiWorktree = false, original
     }
     const args = ['--cached', baseTree, '--', ...paths];
     const patch = run(['diff', ...patchFlags, ...args]);
-    const rows = run(['diff', '--numstat', '-z', ...diffFlags, ...args]).toString().split('\0').filter(Boolean);
-    let additions = 0;
-    let deletions = 0;
-    for (const row of rows) {
-      const [added, removed] = row.split('\t');
-      if (added !== '-') { additions += Number(added); deletions += Number(removed); }
-    }
     // Bind excluded, unattributable content to the same reviewed artifact without exporting its bytes.
     const header = warnings.length ? Buffer.from(warnings.map((s) => '# ' + JSON.stringify(s) + '\n').join('')
       + (unknownState ? '# Unattributed paths SHA-256: ' + unknownState + '\n' : '')) : Buffer.alloc(0);
     const artifact = Buffer.concat([header, patch]);
-    const lines = additions + deletions;
-    return { patch: artifact, stat: run(['diff', '--stat', ...diffFlags, ...args]).toString(),
-      baseline_head: baseHead, snapshot_id: sha256(artifact), volume_metrics: { additions, deletions, lines, files: rows.length,
-        multi_worktree: multiWorktree, volume: volumeScore(lines, rows.length, multiWorktree), attribution_warnings: warnings } };
+    const result = { patch: artifact, snapshot_id: sha256(artifact), baseline_head: baseHead,
+      stat: run(['diff', '--stat', ...diffFlags, ...args]).toString() };
+    const rows = run(['diff', '--numstat', '-z', ...diffFlags, ...args]).toString('latin1').split('\0').slice(0, -1).map(row => {
+      const first = row.indexOf('\t');
+      const second = row.indexOf('\t', first + 1);
+      return { added: row.slice(0, first), removed: row.slice(first + 1, second), path: row.slice(second + 1) };
+    });
+    const raw = lineCounts(rows);
+    const metrics = { ...raw, multi_worktree: multiWorktree, attribution_warnings: warnings };
+    if (scoreGlobs.length) {
+      const excluded = excludedTextRows(rows, run(['diff', '--raw', '-z', ...diffFlags, ...args]), scoreGlobs);
+      const counts = lineCounts(excluded);
+      metrics.raw = raw;
+      metrics.excluded_from_scoring = { ...counts, paths: excluded.map(row => row.label) };
+      if (excluded.length) {
+        for (const key of Object.keys(raw)) metrics[key] -= counts[key];
+        const names = Buffer.from(excluded.map(row => row.path + '\0').join(''), 'latin1');
+        const prune = () => run(['update-index', '--force-remove', '-z', '--stdin'], names);
+        prune(); // The private index still contains the candidate.
+        const candidate = run(['write-tree']).toString().trim();
+        run(['read-tree', baseTree]);
+        prune();
+        const base = run(['write-tree']).toString().trim();
+        const trees = [base, candidate, '--', ...paths];
+        result.scorePatch = Buffer.concat([header, run(['diff', ...patchFlags, ...trees])]);
+        result.scoreStat = run(['diff', '--stat', ...diffFlags, ...trees]);
+      }
+    }
+    metrics.volume = volumeScore(metrics.lines, metrics.files, multiWorktree);
+    return { ...result, volume_metrics: metrics };
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
