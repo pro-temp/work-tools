@@ -1,0 +1,5 @@
+- insert:
+    - id: token-board
+      name: 'token-board'
+      config:
+        codexHome: ''

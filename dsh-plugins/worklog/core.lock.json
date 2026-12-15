@@ -1,0 +1,11 @@
+{
+  "version": "0.1.1",
+  "files": {
+    "core.mjs": "92a5e6d46c66eaf15c5d63b2d9ed9a3ff10e5bffc6d24265890a547a52a6e8c4",
+    "storage.mjs": "31850a6f8263ed43c65912754f6ef706722cf99f7a08eb3432d8eab1045ca4d3",
+    "contract.mjs": "e9d45911c5addf7873e7103c79bf47f654f38e03510a0776eae89385dad942e9",
+    "contracts.d.ts": "988516114ebe30dd0fbf386746357978d3c18831b0419116377b9829b694cf3e",
+    "errors.mjs": "0afca129bdb4dfedfb281c2d45673b524a59ecafdb58d160254b1ce9315368ae",
+    "report.mjs": "90be8e87eee5cb178c90199f150ac2bc527fe07f2686f0de69846f94490f3fbb"
+  }
+}

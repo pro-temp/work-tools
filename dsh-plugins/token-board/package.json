@@ -1,0 +1,47 @@
+{
+  "name": "token-board",
+  "version": "0.16.3",
+  "private": true,
+  "type": "module",
+  "description": "Local ccusage token statistics and Codex quota estimates, migrated from Token Pulse",
+  "engines": { "node": ">=24.21.0", "dsh": ">=0.2.1-rc.3 <0.3.0-0 || ^0.3.0-rc.2" },
+  "peerDependencies": {
+    "@deepseek-ai/dsh-host-authentication-desktop": "^0.3.0-rc.2",
+    "@deepseek-ai/dsh-host-authentication-token": "^0.3.0-rc.2",
+    "@deepseek-ai/dsh-typert-protocol": ">=0.2.1-rc.3 <0.3.0-0 || ^0.3.0-rc.2",
+    "@deepseek-ai/schemastery": "^3.18.5"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/dsh-host-authentication-desktop": { "optional": true },
+    "@deepseek-ai/dsh-host-authentication-token": { "optional": true },
+    "@deepseek-ai/dsh-typert-protocol": { "optional": true },
+    "@deepseek-ai/schemastery": { "optional": true }
+  },
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js", "service.mjs", "codex-quota.mjs", "quota-worker.mjs", "pricing.mjs", "client.js",
+    "cordis.patch.yml", "locale/en.json", "locale/zh.json", "icon.svg", "README.md", "PROVENANCE.md"
+  ],
+  "scripts": {
+    "check": "node --check index.js && node --check service.mjs && node --check codex-quota.mjs && node --check quota-worker.mjs && node --check pricing.mjs && node --check client.js",
+    "test": "node --test --test-concurrency=1 test/*.test.mjs"
+  },
+  "dsh": {
+    "bundle": { "patch": "./cordis.patch.yml" },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-sidebar",
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-connection"
+      ]
+    }
+  }
+}

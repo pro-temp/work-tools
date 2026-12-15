@@ -1,0 +1,1 @@
+{ "meta": { "title": "Currency converter", "description": "Converts an amount along a currency chain with up to six intermediates and exact per-leg arithmetic. Uses Frankfurter central bank reference rates, or Twelve Data live quotes with your own API key. Registers no model tools." } }

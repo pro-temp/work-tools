@@ -1,0 +1,44 @@
+{
+  "name": "@local/dsh-worklog",
+  "version": "0.2.1",
+  "description": "Local Worklog tasks, outcomes, reports and database management for DeepSeek Harness",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=24.21.0", "dsh": ">=0.2.1-rc.3 <0.3.0-0 || ^0.3.0-rc.2" },
+  "peerDependencies": {
+    "@deepseek-ai/dsh-host-authentication-desktop": "^0.3.0-rc.2",
+    "@deepseek-ai/dsh-host-authentication-token": "^0.3.0-rc.2",
+    "@deepseek-ai/dsh-typert-protocol": ">=0.2.1-rc.3 <0.3.0-0 || ^0.3.0-rc.2",
+    "@deepseek-ai/schemastery": "^3.18.5"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/dsh-host-authentication-desktop": { "optional": true },
+    "@deepseek-ai/dsh-host-authentication-token": { "optional": true },
+    "@deepseek-ai/dsh-typert-protocol": { "optional": true },
+    "@deepseek-ai/schemastery": { "optional": true }
+  },
+  "exports": {
+    ".": "./index.mjs",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.mjs", "service.mjs", "files.mjs", "client.js", "synthetic.mjs",
+    "cordis.patch.yml", "core.lock.json", "core/", "README.md",
+    "locale/en.json", "locale/zh.json", "icon.svg"
+  ],
+  "dsh": {
+    "bundle": { "patch": "./cordis.patch.yml" },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-sidebar",
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-connection"
+      ]
+    }
+  }
+}

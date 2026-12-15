@@ -1,0 +1,44 @@
+{
+  "name": "@local/dsh-port-monitor",
+  "version": "0.1.1",
+  "private": true,
+  "type": "module",
+  "description": "Local TCP listening ports with manual process termination for DeepSeek Harness",
+  "engines": { "node": ">=24.21.0", "dsh": ">=0.2.2-rc.1 <0.3.0-0 || ^0.3.0-rc.2" },
+  "peerDependencies": {
+    "@deepseek-ai/dsh-host-authentication-desktop": "^0.3.0-rc.2",
+    "@deepseek-ai/dsh-host-authentication-token": "^0.3.0-rc.2",
+    "@deepseek-ai/dsh-typert-protocol": ">=0.2.2-rc.1 <0.3.0-0 || ^0.3.0-rc.2",
+    "@deepseek-ai/schemastery": "^3.19.0"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/dsh-host-authentication-desktop": { "optional": true },
+    "@deepseek-ai/dsh-host-authentication-token": { "optional": true },
+    "@deepseek-ai/dsh-typert-protocol": { "optional": true },
+    "@deepseek-ai/schemastery": { "optional": true }
+  },
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": ["index.js", "service.mjs", "scan.mjs", "client.js", "cordis.patch.yml", "locale/*.json", "icon.svg", "README.md"],
+  "scripts": {
+    "check": "node --check index.js && node --check service.mjs && node --check scan.mjs && node --check client.js",
+    "test": "node --test --test-concurrency=1 *.test.mjs"
+  },
+  "dsh": {
+    "bundle": { "patch": "./cordis.patch.yml" },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-sidebar",
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-connection"
+      ]
+    }
+  }
+}

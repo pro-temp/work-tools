@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Follow-up suggestions",
+    "description": "After a reply, click the suggestion above the empty composer or press Tab to fill in an editable draft. Send it when ready. Each prediction makes one additional call to the model that answered, using text from the latest prompt and reply in that turn."
+  }
+}

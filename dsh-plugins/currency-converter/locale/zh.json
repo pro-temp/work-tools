@@ -1,0 +1,1 @@
+{ "meta": { "title": "汇率换算", "description": "多段货币链换算：最多 6 个中转币种，高精度逐段计算；默认使用 Frankfurter 央行参考汇率，可配置 Twelve Data API Key 获取盘中实时汇率。不注册模型工具。" } }

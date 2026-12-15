@@ -1,0 +1,8 @@
+- insert:
+    - id: local-worklog
+      name: '@local/dsh-worklog'
+      disabled: false
+      config:
+        mode: local
+        dataDir: ''
+        timezone: Asia/Taipei

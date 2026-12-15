@@ -1,0 +1,8 @@
+.scratch/
+*.tgz
+*.sqlite
+*.sqlite-*
+worklog-*.json
+*.jsonl
+*.jsonl.zst
+.credentials.yaml

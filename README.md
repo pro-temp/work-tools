@@ -1,6 +1,6 @@
 # work-tools
 
-个人自建的跨 Agent Skills、Antigravity（AGY）插件与全局规则集合。本仓库作为**唯一源头**，通过符号链接挂载到本机 `~/.agents/` 与 `~/.gemini/config/` 运行目录。
+个人维护的跨 Agent Skills、Antigravity（AGY）插件、DeepSeek Harness（DSH）插件与全局规则集合。Skills、AGY 插件和规则通过符号链接挂载到本机运行目录。[DSH 插件](dsh-plugins/README.md) 通过 DSH 插件管理器单独安装。
 
 ## 目录结构
 
@@ -21,6 +21,13 @@ work-tools/
 │   ├── conversation-storage/           # 设备存储侧栏，查看占用并归档、恢复或删除会话
 │   ├── next-step-advisor/              # 回复末尾下一步建议 + /next 原生选项卡片
 │   └── shared-agent-skills/            # [已废弃] 旧版 ~/.agents/skills 桥接插件（AGY 已原生支持）
+├── dsh-plugins/                        # DeepSeek Harness 原生插件（5 个）
+│   ├── composer-predictions/            # 生成下一步建议，按 Tab 填入草稿
+│   ├── currency-converter/              # 多段汇率换算与行情缓存
+│   ├── port-monitor/                    # Windows 本地 TCP 端口与进程管理
+│   ├── token-board/                     # 本机 Token 用量与 Codex 额度估算
+│   ├── worklog/                         # 本地 SQLite 工作台账和报告
+│   └── scripts/                         # 隔离的 DSH Host 检查
 ├── rules/                              # 自建全局规则（2 份）
 │   ├── agents/                         # 跨 Agent 全局工程规则（AGENTS.md + ATTRIBUTION.md）
 │   └── antigravity/                    # Antigravity 工作进度汇报规则（AGENTS.md）
@@ -29,6 +36,10 @@ work-tools/
     ├── test-all.mjs                    # 自动发现全仓测试并执行文档检查
     └── install.ps1                     # Windows 一键创建/校验符号链接（原文件自动备份）
 ```
+
+## 安装 DSH 插件
+
+在 DeepSeek Harness 的「插件 → 添加插件」中填入目标插件目录的绝对路径。例如在仓库根目录运行 `(Resolve-Path .\dsh-plugins\token-board).Path` 即可取得 Token 用量插件的路径。5 个插件均可单独安装，无需构建。功能、权限和数据说明见 [DSH 插件目录](dsh-plugins/README.md)。
 
 ## 快速挂载（Windows）
 
@@ -46,7 +57,7 @@ pwsh -File .\scripts\install.ps1 -Status
 pwsh -File .\scripts\install.ps1 -Check
 ```
 
-- 仅管理本仓库包含的条目；本机已有的公司私有 Skill、官方市场插件与第三方插件不受影响。
+- 挂载脚本只管理 Skills、AGY 插件和规则。它会跳过 DSH 插件，已经安装的其他 Skill 和插件不受影响。
 - `agy-plugins/shared-agent-skills` 已废弃（Antigravity App v2.36.0+ / CLI v1.5.16+ 已原生发现 `~/.agents/skills/`），`scripts/install.ps1` 会跳过该目录不再挂载，详见 [shared-agent-skills/README.md](agy-plugins/shared-agent-skills/README.md)。
 
 ## 本地映射对照

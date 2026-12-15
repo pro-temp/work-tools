@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Token usage",
+    "description": "Local token statistics from the installed ccusage, filtered by source, model and date with cost, plus Codex quota-cycle token and API-equivalent cost estimates from local Codex logs. Registers no model tools."
+  }
+}

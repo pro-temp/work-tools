@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Token 用量",
+    "description": "基于系统 ccusage 的本机 Token 统计（来源、模型、日期筛选与成本），以及按本地 Codex 日志估算的额度周期 Token 与 API 等效金额。不注册模型工具。"
+  }
+}

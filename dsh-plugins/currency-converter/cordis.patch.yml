@@ -1,0 +1,3 @@
+- insert:
+    - id: currency-converter
+      name: '@local/dsh-currency-converter'
