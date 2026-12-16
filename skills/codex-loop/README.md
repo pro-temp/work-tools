@@ -150,7 +150,7 @@ codex-loop/
         ├── config.mjs / gate.mjs        # 配置契约、快照绑定和账本状态转换
         ├── adapters/                    # index 注册 cli、mcp 和 dsh-headless，隔离启动与回执协议
         ├── review-snapshot.mjs          # 私有 Git 索引、净 diff、只读指纹
-        ├── score-globs.mjs              # 评分排除规则校验与路径匹配
+        ├── score-globs.mjs              # 评分与独审共用的排除规则校验与路径匹配
         ├── third-party-runner.mjs       # 审查器调用与进程树超时回收
         ├── review-receipt.mjs           # JSON 与 Markdown 独审回执归一化
         ├── review-io.mjs / invoke-review-command.ps1  # 原子记账与命令入口
@@ -171,7 +171,14 @@ codex-loop/
 
 默认由只读子代理评分。运行 `./config-codex-loop.ps1 -Action set-gate -AssessorProvider typesafe` 启用 Jev，追加 `-JevLongContext:$true` 可启用长上下文。模型、端点和总超时可分别用 `-JevModel`、`-JevEndpoint`、`-JevTimeoutSec` 设置。Jev 会向端点发送任务与评分补丁，缺密钥、需要调用方证据或接口故障时交由只读子代理评分。
 
-`risk_gate.score_exclude_globs` 默认为 `[]`，前端测试脚本照常计分。用户要求“排除后端测试类出评分”时，主控先 `./config-codex-loop.ps1 -Action show`，保留仍需使用的规则，按实际技术栈选择 Java/Kotlin 的 `**/src/test/**/*.java`、`**/src/test/**/*.kt`，C# 的 `**/*.Tests/**/*.cs` 或 Go 的 `**/*_test.go`。避免用 `**/*Test*.java` 误排业务类。已有规则为空且用户只要求排除 Java 测试时，运行 `./config-codex-loop.ps1 -Action set-gate -ScoreExcludeGlobs @('**/src/test/**/*.java')`。用户要求清空时传 `-ScoreExcludeGlobs @()`。按授权设置后运行 `./config-codex-loop.ps1 -Action doctor`。正式独审和终检覆盖完整快照。
+`risk_gate.score_exclude_globs` 默认为 `[]`。命中的普通文件（含二进制）同时从风险评分和正式独审中排除。命中时两者共用 `score-diff.patch`，独审概览读取 `score-diff-stat.txt`。`final-diff.patch`、`diff-stat.txt` 和 `snapshot_id` 保留完整净改动。即使只改了被排除的产物，`finalize` 也会拒绝旧的低风险放行或 PASS。
+
+先运行 `./config-codex-loop.ps1 -Action show`，保留已有规则，按授权合并所需路径。
+
+- 若 Git 跟踪仓库根目录下的打包产物，且该目录只含生成文件，可用 `src/main/resources/static/**` 一并排除压缩脚本、字体和图标。勿用 `**/src/main/resources/static/**`，它还会匹配 `layout/default/src/main/resources/static/a.js` 等子模块手写的静态源码。
+- 排除后端测试类时，Java/Kotlin 用 `**/src/test/**/*.java`、`**/src/test/**/*.kt`，C# 用 `**/*.Tests/**/*.cs`，Go 用 `**/*_test.go`。避免用 `**/*Test*.java` 误排业务类。前端测试脚本默认参与评分和独审。
+
+若已有规则为空且只需排除上述打包目录，运行 `./config-codex-loop.ps1 -Action set-gate -ScoreExcludeGlobs @('src/main/resources/static/**')`。用户要求清空时传 `-ScoreExcludeGlobs @()`。保存后运行 `./config-codex-loop.ps1 -Action doctor`。
 
 也可以将下面三个字段合并到 `~/.config/codex-loop/config.json` 的 `risk_gate`，保留其余门禁字段和既有审查者配置。密钥可手动填入 `risk_gate.jev_api_key`，省略或设为 `null` 时读取环境变量 `TYPESAFE_API_KEY`。`show` 掩码显示密钥，`doctor` 离线报告来源。
 

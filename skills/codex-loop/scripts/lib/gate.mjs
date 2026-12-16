@@ -86,11 +86,17 @@ function checkConfig(runDir, state, batchId = null) {
   return { should_skip: skip, reason: skip ? 'skipped_unconfigured' : 'configured', config_snapshot };
 }
 
+function scoringFiles(state, runDir) {
+  const excluded = state.volume_metrics.excluded_from_scoring;
+  return state.score_context_id && excluded.files > 0
+    ? { diffFile: resolve(runDir, 'score-diff.patch'), statFile: resolve(runDir, 'score-diff-stat.txt'), excluded }
+    : { diffFile: resolve(runDir, 'final-diff.patch'), statFile: resolve(runDir, 'diff-stat.txt') };
+}
+
 function scoreContext(state, runDir) {
   if (!state.score_context_id) return {};
-  const excluded_from_scoring = state.volume_metrics.excluded_from_scoring;
-  return { score_context_id: state.score_context_id, excluded_from_scoring,
-    score_diff_file: resolve(runDir, excluded_from_scoring.files ? 'score-diff.patch' : 'final-diff.patch') };
+  return { score_context_id: state.score_context_id, excluded_from_scoring: state.volume_metrics.excluded_from_scoring,
+    score_diff_file: scoringFiles(state, runDir).diffFile };
 }
 
 function snapshot(state, { workDir, runDir, multiWorktree }) {
@@ -99,14 +105,15 @@ function snapshot(state, { workDir, runDir, multiWorktree }) {
   const result = computeSnapshot(workDir, runDir, joint, state.baseline_head, globs);
   const { snapshot_id, volume_metrics } = result;
   delete state.multi_worktree; // A rule refresh preserves this flag only until metrics have been rebuilt.
+  const warnings = volume_metrics.attribution_warnings.map(warning => '\n' + warning).join('');
   writeFileAtomic(join(runDir, 'final-diff.patch'), result.patch);
-  writeFileAtomic(join(runDir, 'diff-stat.txt'), [result.stat, ...volume_metrics.attribution_warnings].join('\n'));
+  writeFileAtomic(join(runDir, 'diff-stat.txt'), result.stat + warnings);
   const previousContext = state.score_context_id;
   const scoreFile = join(runDir, 'score-diff.patch');
   const statFile = join(runDir, 'score-diff-stat.txt');
   if (result.scorePatch) {
     writeFileAtomic(scoreFile, result.scorePatch);
-    writeFileAtomic(statFile, result.scoreStat);
+    writeFileAtomic(statFile, Buffer.concat([result.scoreStat, Buffer.from(warnings)]));
   } else {
     rmSync(scoreFile, { force: true });
     rmSync(statFile, { force: true });
@@ -214,13 +221,12 @@ function patchStat(patch) {
   }).join('\n');
 }
 
-function verifiedScoringPatch(state, runDir) {
-  const full = readVerifiedPatch(runDir, state.snapshot_id);
-  if (!state.score_context_id) return full;
-  const projected = readOptional(join(runDir, 'score-diff.patch'));
-  const digest = projected === null ? state.snapshot_id : sha256(projected);
-  if (digest !== state.score_diff_sha256) throw new Error('Stale or missing score-diff.patch; take a new snapshot');
-  return projected ?? full;
+export function verifiedScoringPatch(state, runDir, full = readVerifiedPatch(runDir, state.snapshot_id)) {
+  const files = scoringFiles(state, runDir);
+  if (!files.excluded) return { ...files, patch: full };
+  const patch = readOptional(files.diffFile);
+  if (patch === null || sha256(patch) !== state.score_diff_sha256) throw new Error('Stale or missing score-diff.patch; take a new snapshot');
+  return { ...files, patch };
 }
 
 function recordScore(state, input) {
@@ -243,18 +249,17 @@ function prepareAssessment(state, input, batchId) {
   requireScorableGate(state);
   if (!snapshotId || snapshotId !== state.snapshot_id) throw new Error('Missing or stale snapshot for assess');
   if (['closed_by_user', 'passed'].includes(state.final_status)) throw new Error('Snapshot is already finalized: ' + state.final_status);
+  const { patch } = verifiedScoringPatch(state, runDir);
   if (state.gate_locked) {
-    readVerifiedPatch(runDir, snapshotId);
     return { ok: true, assessed: false, next_action: 'already_locked', snapshot_id: snapshotId, reason: 'gate_locked' };
   }
   const config = readConfig();
   if (!config.risk_gate.enabled || selectedReviewer(config) === null) throw new Error('Risk gate is unconfigured or disabled');
-  const patch = verifiedScoringPatch(state, runDir);
   const metrics = state.volume_metrics;
   if (metrics.attribution_warnings.length) return subagentFallback(snapshotId, 'attribution_warnings');
   if (metrics.raw?.files > 0 && metrics.excluded_from_scoring.files === metrics.raw.files && metrics.files === 0 && !metrics.multi_worktree) {
     const assessment = { scope: 0, risk: 0, confidence: 'high', inconclusive: false,
-      rationale: '所有变更均为评分规则排除的普通文本文件。', watch_points: ['正式独审仍覆盖完整补丁'],
+      rationale: '所有变更均命中评分与正式独审的排除规则。', watch_points: ['终检仍校验完整快照'],
       assessor: { provider: 'rule', model: null, latency_ms: 0, fallback_reason: null } };
     return finishAssessment(state, { ...input, assessment }, batchId, { rulePolicy: true });
   }

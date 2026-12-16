@@ -7,10 +7,12 @@ import { configAction } from '../scripts/lib/config.mjs';
 import { readGate } from '../scripts/lib/gate.mjs';
 import dsh from '../scripts/lib/adapters/dsh-headless.mjs';
 import { runThirdParty } from '../scripts/lib/third-party-runner.mjs';
-import { assessment, change, cli, pass, profilePatch, ready } from './fixture.mjs';
+import { assessment, change, cli, pass, profilePatch, ready, repo } from './fixture.mjs';
 
 const rubric = readFileSync(new URL('../references/review-rubric.md', import.meta.url), 'utf8');
 const reportGate = /<!-- codex-loop:evidence-gate:start -->([\s\S]*?)<!-- codex-loop:evidence-gate:end -->/.exec(rubric)[1].trim();
+const mcp = { enabled: true, display_name: 'MCP', adapter: 'mcp', server_name: 'audit', tool_name: 'readonly' };
+const assets = 'src/main/resources/static/';
 
 function assertReviewPrompt(prompt, patch) {
   assert.equal(prompt.split(reportGate).length, 2);
@@ -66,6 +68,189 @@ async function configureSync(f, options = {}) {
   await configAction('set-reviewer', { reviewer: 'audit', settings });
   return { settings, invocation: () => JSON.parse(readFileSync(trace)) };
 }
+
+async function configureCliTrace(f) {
+  const trace = join(f.root, 'invocation.json');
+  const mock = join(f.root, 'review cli.mjs');
+  writeFileSync(mock, `
+    import { readFileSync, writeFileSync } from 'node:fs';
+    const [trace, file] = process.argv.slice(2);
+    writeFileSync(trace, JSON.stringify({ file, patch: readFileSync(file, 'utf8'), prompt: readFileSync(0, 'utf8') }));
+    console.log('VERDICT: PASS');
+  `);
+  await configAction('set-reviewer', { reviewer: 'audit', settings: { ...cli, args_template: [mock, trace, '{diff_file}'] } });
+  return () => JSON.parse(readFileSync(trace));
+}
+
+async function lockReview({ action, runDir, workDir }) {
+  await action('check-config', { runDir });
+  const { snapshot_id: snapshotId, score_context_id: scoreContextId } = await action('snapshot', { runDir });
+  await action('record-score', { runDir, snapshotId, scoreContextId, assessment });
+  return { runDir, workDir, snapshotId };
+}
+
+async function buildChanges(t) {
+  const f = repo(t);
+  await configAction('set-gate', { gate: { score_exclude_globs: [assets + '**'] } });
+  mkdirSync(join(f.workDir, assets), { recursive: true });
+  f.write('tracked', 'production change\n');
+  f.write(assets + 'app.abc.js', 'minified bundle\n');
+  f.write(assets + 'ui.woff', Buffer.from([0, 1, 2, 255]));
+  return f;
+}
+
+function assertFilteredReview(f, prompt) {
+  const patch = readFileSync(join(f.runDir, 'score-diff.patch'));
+  const stat = readFileSync(join(f.runDir, 'score-diff-stat.txt'), 'utf8').trimEnd();
+  assertReviewPrompt(prompt, patch.toString());
+  assert.match(patch.toString(), /\+production change/);
+  assert.match(stat, /tracked/);
+  assert.doesNotMatch(stat + patch, /static/);
+  assert.ok(prompt.includes('改动概览\n' + stat + '\n\n已按排除规则省略 2 个文件（+1/-0 行）'));
+  assert.match(prompt, /终检仍覆盖完整快照/);
+  assert.ok(prompt.includes(assets + 'app.abc.js') && prompt.includes(assets + 'ui.woff'));
+  assert.doesNotMatch(prompt, /minified bundle|GIT binary patch|另有 .*条路径/);
+  assert.deepEqual(readFileSync(join(f.runDir, 'third-party-review-1.patch')), patch);
+}
+
+test('CLI uses the same filtered patch for {diff_file}, prompt and archive while PASS binds all bytes', async t => {
+  const f = await buildChanges(t);
+  const invocation = await configureCliTrace(f);
+  const review = await runThirdParty(await lockReview(f));
+  assert.equal(review.verdict, 'pass', review.summary);
+  const { file, patch, prompt } = invocation();
+  assert.equal(file, join(f.runDir, 'score-diff.patch'));
+  assert.equal(patch, readFileSync(file, 'utf8'));
+  assertFilteredReview(f, prompt);
+  assert.equal((await f.action('finalize')).ok, true);
+  f.write(assets + 'ui.woff', Buffer.from([0, 1, 3, 255]));
+  assert.equal((await f.action('finalize')).ok, false);
+});
+
+test('DSH receives the filtered overview, exclusion list and diff over stdin', async t => {
+  const f = await buildChanges(t);
+  const { invocation } = await configureSync(f, { sync_profile: null });
+  const review = await runThirdParty(await lockReview(f));
+  assert.equal(review.verdict, 'pass', review.summary);
+  const { prompt } = invocation();
+  assert.ok(prompt.includes(dsh.promptHint()));
+  assertFilteredReview(f, prompt);
+});
+
+test('MCP compares only the two filtered patches when a build changes its hash', async t => {
+  const f = await buildChanges(t);
+  await configAction('set-reviewer', { reviewer: 'audit', settings: mcp });
+  const first = await lockReview(f);
+  const handoff = await runThirdParty(first);
+  assertFilteredReview(f, handoff.prompt);
+  await f.action('record-review', { snapshotId: first.snapshotId, review: change });
+  renameSync(join(f.workDir, assets, 'app.abc.js'), join(f.workDir, assets, 'app.xyz.js'));
+  f.write(assets + 'ui.woff', Buffer.from([0, 9]));
+  f.write('tracked', 'fixed\n');
+  const second = await f.action('snapshot');
+  unlinkSync(join(f.runDir, 'score-diff-stat.txt'));
+  const { prompt } = await runThirdParty({ ...f, snapshotId: second.snapshot_id });
+  const patch = readFileSync(second.score_diff_file);
+  assertReviewPrompt(prompt, patch.toString());
+  assert.match(prompt, /改动概览\ntracked\n\n已按排除规则/);
+  assert.ok(prompt.includes(assets + 'app.xyz.js'));
+  assert.doesNotMatch(prompt, /app\.abc\.js|minified bundle|GIT binary patch/);
+  const comparison = prompt.slice(prompt.indexOf('上轮→本轮补丁有变化的文件'));
+  assert.match(comparison, /新增\n（无）\n\n移出\n（无）\n\n补丁内容变化\ntracked\n/);
+  assert.doesNotMatch(comparison, /static|完整净 diff/);
+  assert.deepEqual(readFileSync(join(f.runDir, 'third-party-review-2.patch')), patch);
+});
+
+test('review keeps attribution warnings and limits only the displayed exclusion list to 50 paths', async t => {
+  const f = repo(t);
+  await configAction('set-reviewer', { reviewer: 'audit', settings: mcp });
+  await configAction('set-gate', { gate: { score_exclude_globs: [assets + '**'] } });
+  mkdirSync(join(f.workDir, assets), { recursive: true });
+  const paths = Array.from({ length: 52 }, (_, i) => assets + 'chunk-' + String(i).padStart(2, '0') + '.js');
+  f.write(paths[0], 'old bundle\n');
+  f.git('add', paths[0]);
+  f.write('existing.txt', 'before the task\n');
+  await f.action('capture-baseline');
+  for (const path of paths) f.write(path, 'new bundle\n');
+  f.write('tracked', 'review this\n');
+  const { prompt } = await runThirdParty(await lockReview(f));
+  const metrics = readGate(f.runDir).volume_metrics;
+  assert.deepEqual(metrics.excluded_from_scoring.paths, paths);
+  const stat = readFileSync(join(f.runDir, 'score-diff-stat.txt'), 'utf8').trimEnd();
+  assert.match(stat, /Existing untracked path "existing\.txt"/);
+  assert.ok(prompt.includes('改动概览\n' + stat + '\n\n已按排除规则省略 52 个文件（+52/-1 行）'));
+  assert.deepEqual(prompt.match(/src\/main\/resources\/static\/chunk-\d+\.js/g), paths.slice(0, 50));
+  assert.match(prompt, /另有 2 条路径未列出/);
+  assert.doesNotMatch(prompt, /old bundle|new bundle/);
+});
+
+test('a zero cutoff can review an empty filtered patch with an empty or missing stat', async t => {
+  const f = await buildChanges(t);
+  f.write('tracked', 'start\n');
+  await configAction('set-reviewer', { reviewer: 'audit', settings: mcp });
+  await configAction('set-gate', { gate: { threshold: 0 } });
+  await f.action('check-config');
+  const { snapshot_id: snapshotId } = await f.action('snapshot');
+  assert.equal((await f.action('assess', { snapshotId })).next_action, 'run_review');
+  const first = await runThirdParty(f);
+  assertReviewPrompt(first.prompt, '');
+  assert.match(first.prompt, /改动概览\n（无）\n\n已按排除规则省略 2 个文件/);
+  assert.equal(readFileSync(join(f.runDir, 'third-party-review-1.patch')).length, 0);
+  await f.action('record-review', { snapshotId, review: change });
+  unlinkSync(join(f.runDir, 'score-diff-stat.txt'));
+  const second = await runThirdParty(f);
+  assertReviewPrompt(second.prompt, '');
+  assert.match(second.prompt, /改动概览\n（无）\n\n已按排除规则省略 2 个文件/);
+});
+
+test('full workspace and patch are checked before filtered patch integrity, without reserving a round', async t => {
+  const f = await buildChanges(t);
+  await configAction('set-reviewer', { reviewer: 'audit', settings: mcp });
+  const input = await lockReview(f);
+  const before = readGate(f.runDir);
+  const fullFile = join(f.runDir, 'final-diff.patch');
+  const full = readFileSync(fullFile);
+  const scoreFile = join(f.runDir, 'score-diff.patch');
+  const filtered = readFileSync(scoreFile);
+  const reject = async reason => {
+    await assert.rejects(runThirdParty(input), reason);
+    assert.deepEqual(readGate(f.runDir), before);
+    assert.equal(existsSync(join(f.runDir, 'third-party-review-1.patch')), false);
+  };
+  writeFileSync(scoreFile, full);
+  writeFileSync(fullFile, filtered);
+  await reject(/final-diff\.patch/);
+  writeFileSync(fullFile, full);
+  f.write(assets + 'app.abc.js', 'rebuilt\n');
+  await reject(/Stale workspace/);
+  f.write(assets + 'app.abc.js', 'minified bundle\n');
+  await reject(/score-diff\.patch/);
+  unlinkSync(scoreFile);
+  await reject(/score-diff\.patch/);
+  writeFileSync(scoreFile, filtered);
+  assert.equal((await runThirdParty(input)).round, 1);
+});
+
+test('CLI with no matching rule receives the original prompt, full stat, file and archive byte for byte', async t => {
+  const f = repo(t);
+  f.write('tracked', 'production only\n');
+  const invocation = await configureCliTrace(f);
+  const first = await lockReview(f);
+  assert.equal((await runThirdParty(first)).verdict, 'pass');
+  const original = invocation();
+  assert.equal(original.file, join(f.runDir, 'final-diff.patch'));
+  assertReviewPrompt(original.prompt, original.patch);
+  assert.ok(original.prompt.includes(readFileSync(join(f.runDir, 'diff-stat.txt'), 'utf8').trimEnd()));
+  assert.doesNotMatch(original.prompt, /排除规则|终检仍覆盖/);
+  await configAction('set-gate', { gate: { score_exclude_globs: [assets + '**'] } });
+  const second = await lockReview({ ...f, runDir: join(f.root, 'no hits') });
+  assert.equal(second.snapshotId, first.snapshotId);
+  assert.equal((await runThirdParty(second)).verdict, 'pass');
+  assert.deepEqual(invocation(), { ...original, file: join(second.runDir, 'final-diff.patch') });
+  for (const { runDir } of [first, second]) {
+    assert.deepEqual(readFileSync(join(runDir, 'third-party-review-1.patch')), readFileSync(join(runDir, 'final-diff.patch')));
+  }
+});
 
 test('partial DSH stdout retains valid counters and measures only an observed session', async (t) => {
   const f = await ready(t);
@@ -344,7 +529,7 @@ test('a missing or malformed report gate leaves the independent review ledger in
 });
 
 test('MCP handoff pins snapshot and fingerprint; no parallel handoff or stale receipt', async (t) => {
-  const f = await ready(t, { enabled: true, display_name: 'MCP', adapter: 'mcp', server_name: 'audit', tool_name: 'readonly' });
+  const f = await ready(t, mcp);
   const diff = join(f.runDir, 'final-diff.patch');
   const original = readFileSync(diff);
   writeFileSync(diff, 'replaced');
@@ -389,7 +574,7 @@ test('MCP handoff pins snapshot and fingerprint; no parallel handoff or stale re
 });
 
 test('changed snapshot groups added, removed, modified and identical file patches ahead of the full diff', async (t) => {
-  const f = await ready(t, { enabled: true, display_name: 'MCP', adapter: 'mcp', server_name: 'audit', tool_name: 'readonly' });
+  const f = await ready(t, mcp);
   f.git('config', 'core.quotePath', 'false');
   f.write('保持 原样.txt', 'unchanged patch\n');
   f.write('gone.txt', 'only in first review\n');
@@ -413,7 +598,7 @@ test('changed snapshot groups added, removed, modified and identical file patche
 });
 
 test('a previous round without an archived patch still supplies its findings and the current full diff', async (t) => {
-  const f = await ready(t, { enabled: true, display_name: 'MCP', adapter: 'mcp', server_name: 'audit', tool_name: 'readonly' });
+  const f = await ready(t, mcp);
   await f.action('record-review', { snapshotId: f.snapshotId, review: change });
   f.write('tracked', 'fixed\n');
   const second = await f.action('snapshot');
@@ -424,7 +609,7 @@ test('a previous round without an archived patch still supplies its findings and
 });
 
 test('same-snapshot re-review without appeal omits the appeal-only guidance', async (t) => {
-  const f = await ready(t, { enabled: true, display_name: 'MCP', adapter: 'mcp', server_name: 'audit', tool_name: 'readonly' });
+  const f = await ready(t, mcp);
   await f.action('record-review', { snapshotId: f.snapshotId, review: change });
   const { prompt } = await runThirdParty({ ...f, appeal: '   ' });
   assert.ok(prompt.includes(change.findings[0].issue));

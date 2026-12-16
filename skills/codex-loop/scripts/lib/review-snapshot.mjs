@@ -102,13 +102,13 @@ function lineCounts(rows) {
   return { additions, deletions, lines: additions + deletions, files: rows.length };
 }
 
-function excludedTextRows(rows, rawModes, globs) {
+function excludedRegularRows(rows, rawModes, globs) {
   const regular = regularPaths(rawModes);
   const patterns = globs.map(compileScoreGlob);
   const excluded = [];
   let bytePatterns;
   for (const row of rows) {
-    if (row.added === '-' || !regular.has(row.path)) continue;
+    if (!regular.has(row.path)) continue;
     const bytes = Buffer.from(row.path, 'latin1');
     let label;
     if (isUtf8(bytes)) {
@@ -214,7 +214,7 @@ export function computeSnapshot(workDir, runDir, multiWorktree = false, original
     const raw = lineCounts(rows);
     const metrics = { ...raw, multi_worktree: multiWorktree, attribution_warnings: warnings };
     if (scoreGlobs.length) {
-      const excluded = excludedTextRows(rows, run(['diff', '--raw', '-z', ...diffFlags, ...args]), scoreGlobs);
+      const excluded = excludedRegularRows(rows, run(['diff', '--raw', '-z', ...diffFlags, ...args]), scoreGlobs);
       const counts = lineCounts(excluded);
       metrics.raw = raw;
       metrics.excluded_from_scoring = { ...counts, paths: excluded.map(row => row.label) };

@@ -34,7 +34,10 @@
 - **MCP 适配器**：配置 `adapter: "mcp"`、`server_name`、`tool_name`。runner 返回 `adapter_handled_by_coordinator: true` 与提示后，主控只读调用该工具，再通过 `record-review` 绑定本轮快照 ID 与指纹（工具故障也登记 `INCONCLUSIVE`）。未接线的审查者可保存为 `enabled: false`。
 - **内置 DSH 适配器**：配置、模型同步与诊断见 [DSH 配置与诊断](adapters/dsh.md)。
 
-**评分排除规则**。`risk_gate.score_exclude_globs` 省略或为 `[]` 时所有改动参与评分，包括前端测试脚本。规则按仓库根目录匹配，区分大小写，使用 POSIX 分隔符。用户提出“排除后端/Java 测试类出评分”时，先 `show` 查看现有数组，按项目技术栈合并用户授权的规则。Java/Kotlin 用 `**/src/test/**/*.java`、`**/src/test/**/*.kt`，C# 用 `**/*.Tests/**/*.cs`，Go 用 `**/*_test.go`。避免用缺少目录锚点的 `**/*Test*.java` 误排业务类。
+**评分与正式独审的排除规则**。`risk_gate.score_exclude_globs` 省略或为 `[]` 时保留所有改动，包括前端测试脚本。路径相对仓库根目录，区分大小写，使用 POSIX 分隔符 `/`。先 `show` 查看现有数组，再合并用户授权的规则。
+
+- 对 Git 跟踪的根目录打包产物，确认目录内只有生成文件后使用 `src/main/resources/static/**`。勿用 `**/src/main/resources/static/**`，它会连同 `layout/default/src/main/resources/static/a.js` 等子模块手写静态源码一起排除。
+- 排除后端测试类时，Java/Kotlin 用 `**/src/test/**/*.java`、`**/src/test/**/*.kt`，C# 用 `**/*.Tests/**/*.cs`，Go 用 `**/*_test.go`。避免用缺少目录锚点的 `**/*Test*.java` 误排业务类。
 
 用 `./config-codex-loop.ps1 -Action set-gate -ScoreExcludeGlobs $rules` 保存合并后的数组。用户要求清空时传 `-ScoreExcludeGlobs @()`，省略参数则保留现值。设置后运行 `doctor`。未锁门禁在 `check-config` 发现规则变更后须重新 `snapshot`，已锁门禁沿用锁定规则。
 
@@ -69,7 +72,9 @@ $s = ./gate-codex-loop.ps1 -Action snapshot -WorkDir $work -RunDir $run | Conver
 
 快照用私有 Git 索引重放首轮基线并与当前工作区比对（排除 RunDir 本身）；若存在 `attribution_warnings`（旧基线既有未跟踪文件、缺失基线或嵌套子仓未提交变更），主控须核实影响，无法归属时评分标 `inconclusive`。`snapshot_id` 为净补丁及归属信息的 SHA-256。
 
-命中规则的普通文本文件从评分补丁、统计和 `volume` 中扣除。二进制、符号链接、子模块和类型变化仍计分。命中时评分材料为 `score-diff.patch` 和 `score-diff-stat.txt`。正式独审读取完整的 `final-diff.patch`、`diff-stat.txt`，改动被排除文件也会让旧 PASS 失效。
+规则只排除命中的普通文件（含文本和二进制）的新增、修改与删除。符号链接、Git 子模块指针和文件类型变化仍参与评分与正式独审。`git mv` 两侧按各自路径匹配，保留未命中的一侧。`volume_metrics.raw` 记录过滤前的规模，`excluded_from_scoring` 记录扣除的规模与路径。二进制只计文件数，增删行均为零。`volume` 按保留的改动计算。
+
+命中时，评分与正式独审共用 `score-diff.patch`，对应的 `score-diff-stat.txt` 保留归属警告。未命中时沿用 `final-diff.patch` 和 `diff-stat.txt`。这两份完整文件与 `snapshot_id` 始终覆盖全部净改动。即使只改了被排除的文件，`finalize -WorkDir $work` 也会拒绝旧的低风险放行或 PASS。
 
 | 维度 | 分值依据 |
 | --- | --- |
@@ -85,7 +90,7 @@ $result = ./gate-codex-loop.ps1 -Action assess -RunDir $run -WorkDir $work -Snap
 
 - `run_review` 送独审，`finalize` 终检。`already_locked` 沿用已锁定门禁，按已有回执与剩余轮次续办。快照过期、补丁被改写或请求期间账本漂移会报错，重新核对现场。
 - 单工作树中，整份非空改动均命中排除且归属明确时，脚本直接按规则记范围和风险为零。总分阈值或风险下限为零仍触发独审。真正空改动、多工作树与归属警告沿用常规流程。
-- `run_subagent` 按下方协议实查并记分。需要模型评分时，尚未启用 Jev、缺密钥、归属警告、非图片二进制、超出预算或接口故障都走此路径。Jev 收到评分口径的文本 diff，命中排除时还收到排除文件数、行数与路径。图片补丁保留省略标记。本地检查最终 JSON 请求体的 32 MiB 上限。服务端计算 token 窗口，HTTP 400 正文中的 `detail.error_type` 为 `max_tokens_exceeded` 时与本地超限同记 `context_budget_exceeded`。其余 400 记 `http_error`。[TypeSafe 请求限制与错误](https://docs.typesafe.ai/api/errors)
+- `run_subagent` 按下方协议实查并记分。需要模型评分时，尚未启用 Jev、缺密钥、归属警告、过滤后仍有非图片二进制、超出预算或接口故障都走此路径。Jev 收到评分口径的文本 diff，命中排除时还收到排除文件数、行数与路径。图片补丁保留省略标记。本地检查最终 JSON 请求体的 32 MiB 上限。服务端计算 token 窗口，HTTP 400 正文中的 `detail.error_type` 为 `max_tokens_exceeded` 时与本地超限同记 `context_budget_exceeded`。其余 400 记 `http_error`。[TypeSafe 请求限制与错误](https://docs.typesafe.ai/api/errors)
 - Jev 分别选择范围与风险档位，取两题置信度的较小值。低于 0.55 记低，0.55 至不足 0.80 记中，达到 0.80 记高。缺调用方上下文概率 ≥0.6、所选风险低于下限但高危档合计概率 ≥0.35、总分未达阈值但所选风险达到下限，这三种情况优先回退实查。
 - 通过上述三项检查后，总分达到阈值即触发独审。总分恰差一分且置信度低时回退实查，其余低于阈值的结果直接记 `skipped_low`。
 
@@ -119,7 +124,9 @@ $a.assessor = @{ provider = 'subagent'; model = $actualModel; latency_ms = [int6
 ./gate-codex-loop.ps1 -Action record-review -RunDir $run -SnapshotId $s.snapshot_id -ReviewJson $text
 ```
 
-CLI、MCP 与 DSH 的送审提示由 [third-party-runner.mjs](../scripts/lib/third-party-runner.mjs) 统一组装，读取 [review-rubric.md](review-rubric.md) 第 1 节的报告门槛。首审只提供中性目标与验收材料，独审者只做源码静态核验。复审另附上轮发现、快照差异或申诉事实。
+CLI、MCP 与 DSH 的送审提示由 [third-party-runner.mjs](../scripts/lib/third-party-runner.mjs) 统一组装，读取 [review-rubric.md](review-rubric.md) 第 1 节的报告门槛。预留轮次前先核对工作区与完整补丁，命中排除时再校验过滤补丁的 SHA-256。补丁缺失或被改写会报错，不消耗轮次。
+
+首审只提供中性目标与验收材料，独审者只做源码静态核验。命中排除时，提示列明省略的文件数、增删行和前 50 条路径，超出时注明剩余数量。改动概览读取过滤统计，缺失时列出送审补丁中的路径。CLI 的 `{diff_file}`、提示末尾的净 diff 和每轮归档均使用同一份送审补丁。复审另附上轮发现、两轮送审补丁的差异或申诉事实。
 
 1. **逐条核验与申诉。** 主控按 [review-rubric.md](review-rubric.md) 判断发现是否有业务价值。单条建议缺证据可滤去，整次独审无法就快照得出结论才记 `INCONCLUSIVE` 并说明所缺事实。
    - 已入账的 `[BLOCKING]` 全部不成立时，必须保留原回执，在未改代码的当前快照用 `-Appeal` 逐条给出源码位置、反证与复验办法，请独审者裁定。主控不得私改 PASS。

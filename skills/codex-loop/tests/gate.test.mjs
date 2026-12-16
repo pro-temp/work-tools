@@ -14,6 +14,7 @@ import { git as runGit } from '../scripts/lib/worktree.mjs';
 import { assessment, change, cli, jevResponse, mockJev, pass, profilePatch, ready, repo, temporary } from './fixture.mjs';
 
 const javaTests = '**/src/test/**/*.java';
+const staticDir = 'src/main/resources/static/';
 function writePath(f, path, bytes) {
   mkdirSync(dirname(join(f.workDir, path)), { recursive: true });
   f.write(path, bytes);
@@ -58,6 +59,7 @@ test('Jev and subagents use the scored files and counts, with separate full snap
   assert.match(payload.diff_stat, /tracked \| \+1 -1/);
   assert.match(stat.toString(), /web\.spec\.js\s+\|\s+1 \+/);
   assert.match(stat.toString(), /tracked\s+\|\s+2 \+-/);
+  assert.match(stat.toString(), /[^\n]\n$/);
   assert.doesNotMatch(payload.diff_stat + stat.toString(), /\.java/);
   assert.deepEqual(payload.volume_metrics, { lines: 3, files: 2, volume: 0 });
   assert.deepEqual(payload.excluded_from_scoring, { files: 1, lines: 300, paths: [java] });
@@ -98,23 +100,35 @@ test('Jev and subagents use the scored files and counts, with separate full snap
   assert.equal((await record({ assessment })).decision, 'trigger');
 });
 
-test('the rule scorer distinguishes empty diffs and respects both zero cutoffs', async t => {
-  const f = await jevGate(t, { score_exclude_globs: [javaTests] });
+test('the rule scorer skips matching text and binaries, distinguishes empty diffs and respects both zero cutoffs', async t => {
+  const rules = [javaTests, staticDir + '**'];
+  const f = await jevGate(t, { score_exclude_globs: rules });
   f.write('tracked', 'start\n');
   const empty = await f.action('snapshot');
   assert.equal(empty.volume_metrics.raw.files, 0);
   assert.equal((await f.assess({ snapshotId: empty.snapshot_id })).assessment.assessor.provider, 'typesafe');
   writePath(f, 'src/test/java/Case.java', 'test A\n');
+  const font = staticDir + 'ui.woff';
+  writePath(f, font, Buffer.from([0, 1, 2]));
   const snap = await f.action('snapshot');
+  assert.deepEqual(snap.volume_metrics.raw, { files: 2, additions: 1, deletions: 0, lines: 1 });
+  assert.deepEqual(snap.excluded_from_scoring, { ...snap.volume_metrics.raw, paths: [font, 'src/test/java/Case.java'] });
+  assert.equal(readFileSync(snap.score_diff_file).length, 0);
+  assert.equal(readFileSync(join(f.runDir, 'score-diff-stat.txt')).length, 0);
   const snapshotId = snap.snapshot_id;
   const low = await f.assess({ snapshotId, batchId: 'batch' });
   assert.deepEqual([low.assessed, low.next_action, low.assessment.scope, low.assessment.risk], [true, 'finalize', 0, 0]);
   assert.deepEqual(low.assessment.assessor, { provider: 'rule', model: null, latency_ms: 0, fallback_reason: null });
+  assert.match(low.assessment.rationale, /所有变更均命中评分与正式独审的排除规则/);
+  assert.deepEqual(low.assessment.watch_points, ['终检仍校验完整快照']);
   assert.equal(readGate(f.runDir).batch_id, 'batch');
   assert.equal((await f.action('finalize')).ok, true);
   f.write('src/test/java/Case.java', 'changed after scoring\n');
   assert.equal((await f.action('finalize')).ok, false);
   f.write('src/test/java/Case.java', 'test A\n');
+  f.write(font, Buffer.from([0, 1, 3]));
+  assert.equal((await f.action('finalize')).ok, false);
+  f.write(font, Buffer.from([0, 1, 2]));
   for (const [runDir, gate] of [[f.runDir, { threshold: 0 }], [join(f.root, 'floor'), { threshold: 6, high_risk_floor: 0 }]]) {
     await configAction('set-gate', { gate });
     await f.action('check-config', { runDir });
@@ -123,7 +137,7 @@ test('the rule scorer distinguishes empty diffs and respects both zero cutoffs',
     assert.deepEqual([high.next_action, high.assessment.decision], ['run_review', 'trigger']);
   }
   await configAction('set-gate', { gate: { score_exclude_globs: [] } });
-  assert.deepEqual((await f.action('check-config')).config_snapshot.risk_gate.score_exclude_globs, [javaTests]);
+  assert.deepEqual((await f.action('check-config')).config_snapshot.risk_gate.score_exclude_globs, rules);
   assert.equal((await f.action('snapshot')).score_context_id, snap.score_context_id);
   assert.equal((await f.assess({ snapshotId })).next_action, 'already_locked');
   assert.equal(f.mock.requests.length, 1);
@@ -148,12 +162,16 @@ test('multi-worktree and attribution warnings bypass the rule scorer even if eve
   const warned = await f.action('snapshot', { runDir });
   assert.equal(warned.volume_metrics.raw.files, warned.excluded_from_scoring.files);
   assert.equal(warned.volume_metrics.multi_worktree, false);
+  const warnings = '\n' + warned.attribution_warnings.join('\n');
+  assert.match(warnings, /Existing untracked path "src\/test\/A.java"/);
+  assert.equal(readFileSync(join(runDir, 'score-diff-stat.txt'), 'utf8'), warnings);
+  assert.ok(readFileSync(join(runDir, 'diff-stat.txt'), 'utf8').endsWith(warnings));
   const res = await f.assess({ runDir, snapshotId: warned.snapshot_id });
   assert.deepEqual([res.next_action, res.fallback_reason, res.score_context_id], ['run_subagent', 'attribution_warnings', warned.score_context_id]);
   assert.equal(f.mock.requests.length, 1);
 });
 
-test('both trees drop only matching regular text and preserve the production side of a move', async t => {
+test('both trees drop matching regular files but retain links, type changes, gitlinks and the production side of a move', async t => {
   const f = repo(t);
   // This is Git's supported symlink checkout on systems without symlink privileges.
   f.git('config', 'core.symlinks', 'false');
@@ -190,12 +208,13 @@ test('both trees drop only matching regular text and preserve the production sid
   const before = readFileSync(join(f.workDir, '.git/index'));
   const s = await f.action('snapshot');
   assert.deepEqual(readFileSync(join(f.workDir, '.git/index')), before);
-  assert.deepEqual(s.excluded_from_scoring, { files: 4, lines: 5, additions: 2, deletions: 3,
-    paths: [dir + 'Moved.java', removed, dir + 'modified.java', '"src/test/opaque\\377.java"'] });
-  assert.equal(s.volume_metrics.files, 5);
+  assert.deepEqual(s.excluded_from_scoring, { files: 5, lines: 5, additions: 2, deletions: 3,
+    paths: [dir + 'Moved.java', dir + 'binary.java', removed, dir + 'modified.java', '"src/test/opaque\\377.java"'] });
+  assert.equal(s.volume_metrics.files, 4);
   const patch = readFileSync(s.score_diff_file, 'utf8');
   assert.match(patch, /a\/src\/main\/Moved.java b\/src\/main\/Moved.java\ndeleted file mode/);
-  assert.match(patch, /GIT binary patch/);
+  assert.match(readFileSync(join(f.runDir, 'final-diff.patch'), 'utf8'), /GIT binary patch/);
+  assert.doesNotMatch(patch, /GIT binary patch|binary\.java/);
   assert.match(patch, /\+\.\.\/second/);
   assert.match(patch, /\+plain text now/);
   assert.match(patch, /\+Subproject commit/);
@@ -317,6 +336,38 @@ test('both Jev context modes send the complete large diff and the serialized bod
   assert.equal((await f.assess({ snapshotId, task: task + 'x' })).fallback_reason, 'context_budget_exceeded');
   assert.deepEqual(readGate(f.runDir), before);
   assert.equal(f.mock.requests.length, 3);
+});
+
+test('added, changed and removed build binaries count only as files and never reach Jev', async t => {
+  const f = await jevGate(t, { score_exclude_globs: [staticDir + '**'] });
+  const font = staticDir + 'font.woff';
+  const old = staticDir + 'old.ttf';
+  const icon = staticDir + 'icon.ico';
+  writePath(f, font, Buffer.from([0, 1]));
+  writePath(f, old, Buffer.from([0, 2]));
+  f.git('add', staticDir);
+  await f.action('capture-baseline');
+  f.write(font, Buffer.from([0, 3]));
+  f.write(icon, Buffer.from([0, 4]));
+  unlinkSync(join(f.workDir, old));
+  f.write('tracked', 'production change\n');
+  const snap = await f.action('snapshot');
+  const full = computeSnapshot(f.workDir, f.runDir);
+  assert.equal(snap.snapshot_id, full.snapshot_id);
+  assert.deepEqual(readFileSync(join(f.runDir, 'final-diff.patch')), full.patch);
+  assert.equal(readFileSync(join(f.runDir, 'diff-stat.txt'), 'utf8'), full.stat);
+  assert.equal(full.patch.toString().match(/GIT binary patch/g).length, 3);
+  assert.deepEqual(snap.volume_metrics.raw, { files: 4, additions: 1, deletions: 1, lines: 2 });
+  assert.deepEqual(snap.excluded_from_scoring, { files: 3, additions: 0, deletions: 0, lines: 0, paths: [font, icon, old] });
+  assert.doesNotMatch(readFileSync(join(f.runDir, 'score-diff-stat.txt'), 'utf8'), /static|Bin/);
+  const result = await f.assess({ snapshotId: snap.snapshot_id });
+  assert.equal(result.assessment.assessor.provider, 'typesafe');
+  const { state } = f.mock.requests[0].body;
+  assert.deepEqual(state.volume_metrics, { files: 1, lines: 2, volume: 0 });
+  assert.deepEqual(state.excluded_from_scoring, { files: 3, lines: 0, paths: [font, icon, old] });
+  assert.equal(state.diff, readFileSync(snap.score_diff_file, 'utf8'));
+  assert.match(state.diff, /\+production change/);
+  assert.doesNotMatch(state.diff + state.diff_stat, /static|GIT binary patch|二进制文件内容已省略/);
 });
 
 test('Jev strips Git binary bodies, preserves adjacent text diffs, and defers opaque binaries', async t => {

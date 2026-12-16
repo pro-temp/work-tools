@@ -16,10 +16,11 @@ test('score exclusions require a POSIX directory or filename anchor', async t =>
     '*.java', '**/*.java', '*/**', '?*/**/?.java', '**/.*', '**/*..java'].map(rule => [rule])]) {
     await assert.rejects(set(rules), /score_exclude_globs/);
   }
-  const rules = ['**/src/test/**/*.java', '**/*.Tests/**/*.cs', '**/*.Tests.cs', '**/*_test.go', '*Test.java', 'tests/**', 'q?/A+(1).js', 'constructor'];
+  const rules = ['**/src/test/**/*.java', '**/*.Tests/**/*.cs', '**/*.Tests.cs', '**/*_test.go', '*Test.java', 'tests/**',
+    'q?/A+(1).js', 'constructor', 'src/main/resources/static/**'];
   await set(rules);
   assert.deepEqual((await configAction('show', {})).risk_gate.score_exclude_globs, rules);
-  const [java, cs, csFile, go, name, tests, question, literal] = rules.map(compileScoreGlob);
+  const [java, cs, csFile, go, name, tests, question, literal, assets] = rules.map(compileScoreGlob);
   for (const path of ['src/test/A.java', 'src/test/java/A.java', 'orders/src/test/java/A.java']) assert.ok(java.test(path));
   for (const path of ['Src/test/A.java', 'prefixsrc/test/A.java', 'src/test/A.JAVA', 'src/test/A.java\n']) assert.ok(!java.test(path));
   assert.ok(cs.test('Orders.Tests/sub/审查.cs') && !cs.test('OrdersXTests/main.cs'));
@@ -29,6 +30,10 @@ test('score exclusions require a POSIX directory or filename anchor', async t =>
   assert.ok(tests.test('tests/a/b.js'));
   assert.ok(question.test('q验/A+(1).js') && !question.test('q//A+(1).js'));
   assert.ok(literal.test('constructor'));
+  assert.ok(assets.test('src/main/resources/static/a.js'));
+  assert.ok(assets.test('src/main/resources/static/fonts/ui.woff'));
+  assert.ok(!assets.test('layout/default/src/main/resources/static/a.js'));
+  assert.ok(!assets.test('src/main/resources/Static/a.js'));
   await set([]);
   assert.deepEqual(readConfig().risk_gate.score_exclude_globs, []);
 });

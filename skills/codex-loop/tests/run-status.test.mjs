@@ -232,7 +232,10 @@ test('an unreadable or malformed rubric fails preflight before launching Codex',
   const { root, env, invoke } = mockWrapper(t, "require('node:fs').writeFileSync(process.env.MOCK_LAUNCH, 'launched');");
   env.MOCK_LAUNCH = join(root, 'codex-called');
   const installed = join(root, 'installed');
-  cpSync(new URL('../', import.meta.url), installed, { recursive: true });
+  // Copy the runner and its inputs only. The test temp directory can be inside this skill.
+  for (const dir of ['scripts', 'references']) {
+    cpSync(new URL(`../${dir}/`, import.meta.url), join(installed, dir), { recursive: true });
+  }
   const file = join(installed, 'references/review-rubric.md');
   const start = '<!-- codex-loop:evidence-gate:start -->';
   const end = '<!-- codex-loop:evidence-gate:end -->';

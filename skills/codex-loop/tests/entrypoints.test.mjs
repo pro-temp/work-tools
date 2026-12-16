@@ -18,8 +18,13 @@ test('PowerShell public entry points complete one configured review with UTF-8 J
     import { readFileSync } from 'node:fs';
     assert.deepEqual(process.argv.slice(2), ['--model','local model','--effort=low']);
     const prompt = readFileSync(0, 'utf8');
-    assert.ok(prompt.includes('实际验收') && prompt.includes('+package main'));
-    assert.ok(prompt.includes(readFileSync(${JSON.stringify(join(f.runDir, 'diff-stat.txt'))}, 'utf8').trimEnd()));
+    const patch = readFileSync(${JSON.stringify(join(f.runDir, 'score-diff.patch'))}, 'utf8');
+    const stat = readFileSync(${JSON.stringify(join(f.runDir, 'score-diff-stat.txt'))}, 'utf8').trimEnd();
+    assert.ok(prompt.includes('实际验收') && prompt.endsWith('最终净 diff\\n' + patch));
+    assert.ok(patch.includes('+let n = 0;') && stat.includes('new.js'));
+    assert.ok(prompt.includes('改动概览\\n' + stat + '\\n\\n已按排除规则省略 1 个文件（+1/-0 行）'));
+    assert.ok(prompt.includes('终检仍覆盖完整快照') && prompt.includes('new_test.go'));
+    assert.ok(!prompt.includes('package main') && !(patch + stat).includes('new_test.go'));
     console.log('VERDICT: PASS');`);
   ps('config-codex-loop', '-Action', 'set-concurrency', '-MaxConcurrency', '6');
   ps('config-codex-loop', '-Action', 'set-reviewer', '-Reviewer', 'local', '-ReviewerJson', JSON.stringify({ ...cli, args_template: [mock],
@@ -44,11 +49,14 @@ test('PowerShell public entry points complete one configured review with UTF-8 J
     '-WorkDir', f.workDir, '-SnapshotId', s.snapshot_id, '-Task', '实际验收'], { windowsHide: true });
   assert.equal(JSON.parse(stdout).next_action, 'finalize');
   assert.equal(mockServer.requests[0].body.state.task, '实际验收');
+  assert.equal(mockServer.requests[0].body.state.diff, readFileSync(s.score_diff_file, 'utf8'));
   assert.equal(mockServer.requests[0].headers['typesafe-danger-zone-long-context'], 'true');
   assert.equal(gate('-Action', 'record-score', '-SnapshotId', s.snapshot_id, '-ScoreContextId', s.score_context_id,
     '-AssessmentJson', JSON.stringify(assessment)).decision, 'trigger');
   const review = ps('run-third-party-review', '-WorkDir', f.workDir, '-RunDir', f.runDir, '-Task', '实际验收', '-Model', 'local model', '-Effort', 'low');
   assert.equal(review.verdict, 'pass', review.summary);
+  assert.deepEqual(readFileSync(join(f.runDir, 'third-party-review-1.patch')), readFileSync(s.score_diff_file));
+  assert.match(readFileSync(join(f.runDir, 'final-diff.patch'), 'utf8'), /\+package main/);
   assert.equal(gate('-Action', 'finalize', '-WorkDir', f.workDir).ok, true);
   f.write('new_test.go', 'changed after PASS\n');
   assert.equal((await f.action('finalize')).ok, false);
