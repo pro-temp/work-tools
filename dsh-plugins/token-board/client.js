@@ -147,8 +147,69 @@ window.__ModuleLoader__.load({
       .tp-quota{container:quota / inline-size;display:grid;grid-template-columns:minmax(0,1fr);gap:14px}
       .tp-quota-head,.tp-title-line,.tp-quota-status{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
       .tp-quota-head{justify-content:space-between}.tp-quota-status{font-size:12px;color:var(--dsw-alias-label-secondary)}
-      .tp-plan{font-size:12px;font-weight:700;padding:2px 10px;border-radius:999px;border:1px solid}
-      .tp-plan[data-plan=plus]{color:#3b82f6;border-color:#3b82f666;background:#3b82f61a}.tp-plan[data-plan=pro]{color:#a855f7;border-color:#a855f766;background:#a855f71a}
+      .tp-plan{
+        position:relative;isolation:isolate;overflow:hidden;display:inline-flex;align-items:center;flex:none;gap:5px;height:25px;padding:0 11px 0 4px;
+        border-radius:999px;border:1px solid;font-size:11.5px;font-weight:800;line-height:1;letter-spacing:.11em;text-transform:uppercase;
+        transition:transform .16s ease,box-shadow .16s ease;
+      }
+      .tp-plan::before{content:'';position:absolute;inset:2px;z-index:0;border-radius:999px;pointer-events:none}
+      .tp-plan::after{content:'';position:absolute;inset:0;z-index:2;pointer-events:none;transform:translateX(-110%);animation:tp-plan-sheen var(--tp-shine)}
+      .tp-plan:hover{transform:translateY(-1px)}
+      .tp-plan-coin{position:relative;z-index:1;width:17px;height:17px;border-radius:50%;flex:none;display:grid;place-items:center;border:1px solid}
+      .tp-plan-text{position:relative;z-index:1;-webkit-background-clip:text;background-clip:text;color:transparent}
+      .tp-plan[data-plan=plus]{
+        border-color:#4b96ee;--tp-shine:5.2s ease-in-out .8s infinite;
+        background:linear-gradient(120deg,#f5fbff 0%,#cde8ff 22%,#70b8ff 50%,#d0ebff 76%,#f0f9ff 100%);
+        box-shadow:inset 0 1px 0 #ffffff,inset 0 -1px 0 #357ad4,0 1px 2px #1d57b83d,0 0 9px #60b4ff40;
+      }
+      .tp-plan[data-plan=plus]::before{
+        background:linear-gradient(135deg,#8acbff 0%,#52a4fc 30%,#3182eb 58%,#59a9fd 84%,#96d1ff 100%);
+        box-shadow:inset 0 1px 1px #1a5bb847,inset 0 -1px 0 #eaf6ffbd;
+      }
+      .tp-plan[data-plan=plus]::after{background:linear-gradient(112deg,transparent 30%,#eef8ff38 44%,#ffffffe6 50%,#dcefff40 56%,transparent 70%)}
+      .tp-plan[data-plan=plus] .tp-plan-coin{
+        background:radial-gradient(circle at 30% 25%,#def2ff 0%,#63b2fc 48%,#2b7ae2 84%,#84caff 100%);
+        border-color:#eaf7ff;box-shadow:0 1px 1.5px #1a52ab78,inset 0 -1px 1px #1d5bc266;
+      }
+      .tp-plan[data-plan=plus] .tp-plan-coin svg{filter:drop-shadow(0 .5px 0 #1b56b8d9)}
+      .tp-plan[data-plan=plus] .tp-plan-text{
+        background-image:linear-gradient(180deg,#ffffff 0%,#f2f9ff 50%,#d0e9ff 100%);
+        filter:drop-shadow(0 1px 0 #1d57b8e6) drop-shadow(0 0 .8px #2667ce75);
+      }
+      .tp-plan[data-plan=plus]:hover{box-shadow:inset 0 1px 0 #ffffff,inset 0 -1px 0 #357ad4,0 2px 5px #1d57b852,0 0 13px #60b4ff6b}
+      .tp-plan[data-plan=pro]{
+        border-color:#d99310;--tp-shine:4.2s ease-in-out .4s infinite;
+        background:linear-gradient(120deg,#fff9cc 0%,#ffe166 20%,#f5b418 48%,#ffe473 74%,#fff6be 100%);
+        box-shadow:inset 0 1px 0 #fffef5,inset 0 -1px 0 #c97f06,0 1px 2px #a6640047,0 0 10px #ffd03847;
+      }
+      .tp-plan[data-plan=pro]::before{
+        background:linear-gradient(135deg,#ffe169 0%,#f6ba22 28%,#e2990d 55%,#f7c22e 82%,#ffdf68 100%);
+        box-shadow:inset 0 1px 1px #b2660052,inset 0 -1px 0 #fffad2b8;
+      }
+      .tp-plan[data-plan=pro]::after{background:linear-gradient(112deg,transparent 30%,#fffdeb38 44%,#fffff8eb 50%,#fffad240 56%,transparent 70%)}
+      .tp-plan[data-plan=pro] .tp-plan-coin{
+        background:radial-gradient(circle at 30% 25%,#ffec8a 0%,#f5b61a 46%,#d98c08 82%,#f8c83c 100%);
+        border-color:#fff6bd;box-shadow:0 1px 1.5px #a65e008c,inset 0 -1px 1px #ba6c0073;
+      }
+      .tp-plan[data-plan=pro] .tp-plan-coin svg{filter:drop-shadow(0 .5px 0 #a25c00e0)}
+      .tp-plan[data-plan=pro] .tp-plan-text{
+        background-image:linear-gradient(180deg,#ffffff 0%,#fffbe0 48%,#ffe588 100%);
+        filter:drop-shadow(0 1px 0 #a25c00eb) drop-shadow(0 0 .8px #b86c007a);
+      }
+      .tp-plan[data-plan=pro]:hover{box-shadow:inset 0 1px 0 #ffffff,inset 0 -1px 0 #c97f06,0 2px 5px #a6640059,0 0 14px #ffd03875}
+      .tp-pro-glint{
+        position:absolute;top:1px;right:6px;width:9px;height:9px;z-index:3;pointer-events:none;opacity:0;
+        background:radial-gradient(circle,#ffffff 0%,#fff9d2 45%,transparent 72%);
+        clip-path:polygon(50% 0,58% 42%,100% 50%,58% 58%,50% 100%,42% 58%,0 50%,42% 42%);
+        transform:scale(.3);animation:tp-plan-glint var(--tp-shine);
+      }
+      @keyframes tp-plan-sheen{0%{transform:translateX(-110%)}30%,100%{transform:translateX(115%)}}
+      @keyframes tp-plan-glint{0%,14%,32%,100%{opacity:0;transform:scale(.3) rotate(0deg)}22%{opacity:1;transform:scale(1) rotate(22deg)}}
+      @media(prefers-reduced-motion:reduce){
+        .tp-plan{transition:none}
+        .tp-plan:hover{transform:none}
+        .tp-plan::after,.tp-pro-glint{animation:none}
+      }
       .tp-local{display:inline-flex;align-items:center;gap:8px;font-size:12px;font-weight:600;padding:5px 12px;border-radius:999px;color:var(--dsw-alias-state-success-primary);background:var(--dsw-alias-state-success-tertiary)}
       .tp-local i{width:7px;height:7px;border-radius:50%;background:currentColor}
       .tp-quota-grid{display:grid;grid-template-columns:minmax(0,1.6fr) minmax(0,1fr);gap:14px;align-items:start}
@@ -444,6 +505,13 @@ window.__ModuleLoader__.load({
     const RefreshIcon = () => svg(17, [h('path', { key: 1, d: 'M20 11a8 8 0 1 0-2.3 5.7L20 14' }), h('path', { key: 2, d: 'M20 6v5h-5' })]);
     const CalendarIcon = () => svg(15, [h('path', { key: 1, d: 'M7 3v3M17 3v3M4 9h16' }), h('rect', { key: 2, x: 4, y: 5, width: 16, height: 15, rx: 2 })]);
     const BoltIcon = () => svg(24, h('path', { d: 'm13 2-9 12h7l-1 8 9-12h-7l1-8Z' }));
+    const PlanCoin = ({ plan }) => h('span', { className: 'tp-plan-coin', 'aria-hidden': true },
+      svg(13, [
+        h('circle', { key: 1, cx: 12, cy: 12, r: 10.6, stroke: plan === 'pro' ? '#fff7c4' : '#e8f6ff', strokeWidth: .9, strokeDasharray: '1.6 1.6', opacity: .7 }),
+        plan === 'pro'
+          ? h('path', { key: 2, fill: '#ffffff', stroke: 'none', d: 'M12 4.2 13.8 10.2 19.8 12 13.8 13.8 12 19.8 10.2 13.8 4.2 12 10.2 10.2Z' })
+          : h('path', { key: 2, stroke: '#ffffff', strokeWidth: 2.6, d: 'M12 6.2v11.6M6.2 12h11.6' }),
+      ]));
 
     function Modal({ label, onClose, children }) {
       const ref = React.useRef(null);
@@ -699,7 +767,9 @@ window.__ModuleLoader__.load({
       return h('section', { className: 'tp-card tp-quota', 'aria-busy': quota.loading, 'aria-live': 'polite' },
         h('div', { className: 'tp-quota-head' },
           h('div', { className: 'tp-title-line' }, h('h2', null, t('quotaTitle')),
-            plan !== null && h('span', { className: 'tp-plan', 'data-plan': plan, title: snapshot.planType }, plan === 'pro' ? 'Pro' : 'Plus')),
+            plan !== null && h('span', { className: 'tp-plan', 'data-plan': plan, title: snapshot.planType },
+              h(PlanCoin, { plan }), h('span', { className: 'tp-plan-text' }, plan === 'pro' ? 'Pro' : 'Plus'),
+              plan === 'pro' && h('i', { className: 'tp-pro-glint', 'aria-hidden': true }))),
           h('div', { className: 'tp-quota-status' },
             snapshot !== null && h('time', { dateTime: snapshot.observedAt }, f.age(snapshot.observedAt), ' · ', f.dateTime(new Date(snapshot.observedAt))),
             h('span', { className: 'tp-local' }, h('i'), t('localOnly')))),
