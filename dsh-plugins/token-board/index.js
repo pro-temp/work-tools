@@ -38,11 +38,11 @@ export class TokenBoardHost extends TypertRemoteService {
 
   async request(action, params) {
     const invocation = this.ctx.invocation;
-    if (invocation === undefined || invocation.peer.principal.kind !== 'owner') throw new RemoteError('token-board/owner-required', 'Use the authenticated DSH interface.');
+    if (invocation === undefined || invocation.peer.principal.kind !== 'owner') throw new RemoteError('token-board/owner-required', 'Use the authenticated DSH interface.', {});
     // Statistics and the ccusage upgrade are UI actions; a model or API peer cannot invoke them.
-    if (!isWindowPeer(this.ownerCtx, invocation.peer)) throw new RemoteError('token-board/ui-required', 'Use the DSH browser or desktop window.');
+    if (!isWindowPeer(this.ownerCtx, invocation.peer)) throw new RemoteError('token-board/ui-required', 'Use the DSH browser or desktop window.', {});
     try { return await this.usage.call(action, params); }
-    catch (error) { throw new RemoteError('token-board/query-failed', error.message); }
+    catch (error) { throw new RemoteError('token-board/query-failed', error.message, {}); }
   }
 }
 

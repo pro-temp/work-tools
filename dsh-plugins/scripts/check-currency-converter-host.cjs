@@ -98,7 +98,7 @@ async function main() {
     await assert.rejects(root.currencyConverter.request('settings', {}), { code: 'currency-converter/owner-required' });
     await assert.rejects(invoke('quote', { currencies: chain, mode: 'reference' }), { code: 'currency-converter/invalid-request' });
     await assert.rejects(invoke('saveKey', { key: 'short' }), { code: 'currency-converter/invalid-request' });
-    await assert.rejects(invoke('setMode', { mode: 'live' }), { code: 'currency-converter/missing-key' });
+    await assert.rejects(invoke('setMode', { mode: 'live' }), { code: 'currency-converter/missing-key', details: {} });
 
     // A rejected key is not stored; an accepted key goes to the credentials record, never back to the caller.
     const rejected = await invoke('saveKey', { key: 'wrong-test-key-0002' });

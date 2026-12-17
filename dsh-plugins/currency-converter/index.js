@@ -57,11 +57,11 @@ export class CurrencyConverterHost extends TypertRemoteService {
 
   async request(action, params) {
     const invocation = this.ctx.invocation;
-    if (invocation === undefined || invocation.peer.principal.kind !== 'owner') throw new RemoteError('currency-converter/owner-required', 'Use the authenticated DSH interface.');
+    if (invocation === undefined || invocation.peer.principal.kind !== 'owner') throw new RemoteError('currency-converter/owner-required', 'Use the authenticated DSH interface.', {});
     // Key management and quotes are UI actions; a model or API peer cannot invoke them.
-    if (!isWindowPeer(this.ownerCtx, invocation.peer)) throw new RemoteError('currency-converter/ui-required', 'Use the DSH browser or desktop window.');
+    if (!isWindowPeer(this.ownerCtx, invocation.peer)) throw new RemoteError('currency-converter/ui-required', 'Use the DSH browser or desktop window.', {});
     try { return await this.converter.call(action, params, invocation.signal); }
-    catch (error) { throw new RemoteError(`currency-converter/${error instanceof ConverterError ? error.code : 'failed'}`, error.message); }
+    catch (error) { throw new RemoteError(`currency-converter/${error instanceof ConverterError ? error.code : 'failed'}`, error.message, {}); }
   }
 }
 

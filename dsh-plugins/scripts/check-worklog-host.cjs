@@ -65,6 +65,7 @@ async function main() {
     assert.deepEqual(await invoke('request',args),created);
     const wire=await root.typertGateway.invokeRpc('worklog/request',{args:{...args,params:{...input,title:'Conflict'}}},new AbortController().signal,browser);
     assert.equal(wire.ok,false);assert.equal(wire.error.code,'OPERATION_CONFLICT');
+    assert.deepEqual(wire.error.details, {});
     await assert.rejects(invoke('request',{...args,source:'ui'}),{code:'gateway/arguments-invalid'});
     await assert.rejects(invoke('request',{...args,binding:'old-binding'}),{code:'BINDING_CHANGED'});
     await assert.rejects(invoke('request',args,apiOwner),{code:'LOCAL_UI_REQUIRED'});

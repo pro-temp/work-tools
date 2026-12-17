@@ -39,12 +39,12 @@ export class PortMonitorHost extends TypertRemoteService {
 
   async request(action, params) {
     const invocation = this.ctx.invocation;
-    if (invocation === undefined || invocation.peer.principal.kind !== 'owner') throw new RemoteError('port-monitor/owner-required', 'Use the authenticated DSH interface.');
+    if (invocation === undefined || invocation.peer.principal.kind !== 'owner') throw new RemoteError('port-monitor/owner-required', 'Use the authenticated DSH interface.', {});
     // Ending processes stays a manual action in the local window; model, API and remote-host peers cannot request it.
     const connection = this.ownerCtx.connection;
-    if (!isWindowPeer(this.ownerCtx, invocation.peer) || connection.allowsRemoteAuthorities) throw new RemoteError('port-monitor/ui-required', 'Use the local DSH window.');
+    if (!isWindowPeer(this.ownerCtx, invocation.peer) || connection.allowsRemoteAuthorities) throw new RemoteError('port-monitor/ui-required', 'Use the local DSH window.', {});
     try { return await this.monitor.call(action, params); }
-    catch (error) { throw new RemoteError('port-monitor/request-failed', error.message); }
+    catch (error) { throw new RemoteError('port-monitor/request-failed', error.message, {}); }
   }
 }
 

@@ -70,7 +70,7 @@ async function main() {
 
     await assert.rejects(invoke('list', {}, new Peer(root, { principal: { kind: 'owner' } })), { code: 'port-monitor/ui-required' });
     await assert.rejects(invoke('list', {}, new Peer(root, { principal: { kind: 'test-guest' } })), { code: 'remote-access/denied' });
-    await assert.rejects(invoke('list', { all: true }), { code: 'port-monitor/request-failed' });
+    await assert.rejects(invoke('list', { all: true }), { code: 'port-monitor/request-failed', details: {} });
     await assert.rejects(root.portMonitor.request('list', {}), { code: 'port-monitor/owner-required' });
     const protectedBatch = { targets: [target(self)] };
     await assert.rejects(invoke('killBatch', protectedBatch, new Peer(root, { principal: { kind: 'owner' } })), { code: 'port-monitor/ui-required' });

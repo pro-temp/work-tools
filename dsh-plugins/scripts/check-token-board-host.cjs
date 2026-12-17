@@ -22,7 +22,7 @@ async function main() {
   const { TypertRegistry } = runtime('@deepseek-ai/dsh-typert-registry');
   const { RemoteAccessService } = runtime('@deepseek-ai/dsh-api-remote-access');
   const { TypertGatewayService } = runtime('@deepseek-ai/dsh-api-gateway');
-  const { Peer } = runtime('@deepseek-ai/dsh-client-connection');
+  const { Peer, rpcErrorSchema } = runtime('@deepseek-ai/dsh-client-connection');
   mkdirSync(resolve(__dirname, '../.scratch/token-board'), { recursive: true });
   const directory = mkdtempSync(resolve(__dirname, '../.scratch/token-board/host-'));
   const sessions = join(directory, 'sessions', '2026');
@@ -48,6 +48,7 @@ async function main() {
   const plugin = await import(pathToFileURL(resolve(__dirname, '../token-board/index.js')));
   const root = new Context();
   const commands = [];
+  let installed = true;
   try {
     await root.plugin(TypertRegistry);
     await root.plugin(RemoteAccessService);
@@ -62,7 +63,7 @@ async function main() {
         const text = spec.command.includes('codex daily')
           ? JSON.stringify({ totals: { inputTokens: 1000, cacheReadTokens: 0, cacheCreationTokens: 0, outputTokens: 100, totalTokens: 1100, costUSD: 2 }, daily: [{ models: { 'gpt-6.1-sol': { totalTokens: 1100 } } }] })
           : spec.command.includes('--version') ? 'C:\\node\\ccusage.ps1\nccusage 20.0.50\n' : JSON.stringify(REPORT);
-        return { result: async () => ({ exitCode: 0, timedOut: false, aborted: false, stdout: { text, truncated: false }, stderr: { text: '' } }) };
+        return { result: async () => ({ exitCode: installed ? 0 : 127, timedOut: false, aborted: false, stdout: { text: installed ? text : '', truncated: false }, stderr: { text: '' } }) };
       };
     });
     const fiber = root.plugin(plugin, { codexHome: directory });
@@ -97,17 +98,26 @@ async function main() {
     assert.equal(quota.estimate.estimatedTotalCostUsd, 60);
     assert.equal(quota.estimate.estimatedRemainingCostUsd, 45);
     assert.equal(commands.find(spec => spec.command.includes('codex daily')).env.CODEX_HOME.includes('token-board-'), true);
-    await assert.rejects(invoke('quota', {}, apiOwner), { code: 'token-board/ui-required' });
+    // Direct invoke() skips the response validation performed by the desktop client.
+    installed = false;
+    assert.equal((await invoke('status', {})).installed, false);
+    const args = { action: 'usage', params: { since: null, until: '2026-11-17' } };
+    const wire = await root.typertGateway.invokeRpc('tokenBoard/request', { args }, new AbortController().signal, browser);
+    assert.equal(wire.ok, false);
+    const failure = rpcErrorSchema.parse(JSON.parse(JSON.stringify(wire.error)));
+    assert.equal(failure.code, 'token-board/query-failed');
+    assert.match(failure.message, /未找到 ccusage/);
+    await assert.rejects(invoke('quota', {}, apiOwner), { code: 'token-board/ui-required', details: {} });
     await assert.rejects(invoke('quota', {}, guest), { code: 'remote-access/denied' });
     await assert.rejects(invoke('usage', { since: null, until: "2026-11-17'" }), { code: 'token-board/query-failed' });
     await assert.rejects(invoke('quota', { approved: true }), { code: 'token-board/query-failed' });
-    await assert.rejects(root.tokenBoard.request('quota', {}), { code: 'token-board/owner-required' });
+    await assert.rejects(root.tokenBoard.request('quota', {}), { code: 'token-board/owner-required', details: {} });
     const service = root.tokenBoard.usage;
     await fiber.dispose();
     assert.equal(service.closed, true);
     assert.equal(root.get('tokenBoard'), undefined);
     assert.throws(() => service.call('status', {}), /正在关闭/);
-    console.log(JSON.stringify({ status: 'passed', host: process.versions.node, checks: ['RPC', 'browser-only', 'input validation', 'ccusage report', 'quota worker and pricing', 'unload'] }));
+    console.log(JSON.stringify({ status: 'passed', host: process.versions.node, checks: ['RPC', 'browser-only', 'input validation', 'ccusage report', 'missing ccusage RPC error', 'quota worker and pricing', 'unload'] }));
   } finally {
     await root.fiber.dispose();
     hook.deregister();

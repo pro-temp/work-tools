@@ -452,14 +452,18 @@ window.__ModuleLoader__.load({
       }
 
       function refreshStatus() {
-        statusTask ??= rpc('status', {}).then(data => update('status', { data, error: null }), error => update('status', { error: error.message }))
+        statusTask ??= rpc('status', {}).then(data => update('status', { data, error: null }), error => update('status', { data: null, error: error.message }))
           .finally(() => { statusTask = null; });
         return statusTask;
       }
 
-      // Usage first, then the quota scan and its pricing run, as in Token Pulse.
+      // The CLI can change outside the panel when the active Node version changes.
       function refreshAll() {
-        dashboardTask ??= (async () => { await requestUsage(); await refreshQuota(); })().finally(() => { dashboardTask = null; });
+        dashboardTask ??= (async () => {
+          void refreshStatus();
+          await requestUsage();
+          await refreshQuota();
+        })().finally(() => { dashboardTask = null; });
         return dashboardTask;
       }
 
@@ -476,7 +480,6 @@ window.__ModuleLoader__.load({
         start() {
           if (started) return;
           started = true;
-          void refreshStatus();
           void refreshAll();
         },
         refreshAll,

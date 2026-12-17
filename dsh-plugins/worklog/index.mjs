@@ -63,11 +63,11 @@ class WorklogHost extends TypertRemoteService {
 
   authorize(binding) {
     const invocation = this.ctx.invocation;
-    if (invocation === undefined || invocation.peer.principal.kind !== 'owner') throw new RemoteError('SOURCE_FORBIDDEN', 'Worklog is available only through the local user interface.');
+    if (invocation === undefined || invocation.peer.principal.kind !== 'owner') throw new RemoteError('SOURCE_FORBIDDEN', 'Worklog is available only through the local user interface.', {});
     const connection = this.ownerCtx.get('connection');
-    if (connection === undefined || !isWindowPeer(this.ownerCtx, invocation.peer) || connection.allowsRemoteAuthorities) throw new RemoteError('LOCAL_UI_REQUIRED', 'Use the local authenticated DSH window. API and remote-host peers cannot access Worklog.');
-    if (this.closed) throw new RemoteError('SERVICE_CLOSED', 'Worklog is closing. Reconnect before reading.');
-    if (binding !== undefined && binding !== this.binding) throw new RemoteError('BINDING_CHANGED', 'The ledger binding changed. Refresh before creating a new request; do not retarget an unconfirmed request.');
+    if (connection === undefined || !isWindowPeer(this.ownerCtx, invocation.peer) || connection.allowsRemoteAuthorities) throw new RemoteError('LOCAL_UI_REQUIRED', 'Use the local authenticated DSH window. API and remote-host peers cannot access Worklog.', {});
+    if (this.closed) throw new RemoteError('SERVICE_CLOSED', 'Worklog is closing. Reconnect before reading.', {});
+    if (binding !== undefined && binding !== this.binding) throw new RemoteError('BINDING_CHANGED', 'The ledger binding changed. Refresh before creating a new request; do not retarget an unconfirmed request.', {});
   }
 
   async connect() {
@@ -83,11 +83,11 @@ class WorklogHost extends TypertRemoteService {
 
   async request(binding, method, params) {
     this.authorize(binding);
-    if (this.ledger === null) throw new RemoteError('NOT_CONNECTED', 'Choose a local Worklog directory first.');
+    if (this.ledger === null) throw new RemoteError('NOT_CONNECTED', 'Choose a local Worklog directory first.', {});
     try { return await this.ledger.call(method, params); }
     catch (error) {
       const failure = publicError(error);
-      throw new RemoteError(failure.code, failure.message);
+      throw new RemoteError(failure.code, failure.message, {});
     }
   }
 
@@ -99,9 +99,9 @@ class WorklogHost extends TypertRemoteService {
   async pickDirectory(binding) {
     this.authorize(binding);
     const picker = this.ownerCtx.get('directoryPicker');
-    if (picker === undefined) throw new RemoteError('PICKER_UNAVAILABLE', 'Enter the absolute directory path instead.');
+    if (picker === undefined) throw new RemoteError('PICKER_UNAVAILABLE', 'Enter the absolute directory path instead.', {});
     const capability = picker.capability();
-    if (capability.kind !== 'native') throw new RemoteError('PICKER_UNAVAILABLE', 'Enter the absolute directory path on this host.');
+    if (capability.kind !== 'native') throw new RemoteError('PICKER_UNAVAILABLE', 'Enter the absolute directory path on this host.', {});
     return capability.pick(this.ctx.invocation.signal);
   }
 
@@ -111,9 +111,9 @@ class WorklogHost extends TypertRemoteService {
       object(input, ['dataDir', 'initialize', 'timezone']);
       const timezone = validateTimezone(input.timezone);
       const editor = this.ownerCtx.get('configEditor');
-      if (editor === undefined) throw new RemoteError('CONFIG_UNAVAILABLE', 'This host cannot save plugin configuration.');
+      if (editor === undefined) throw new RemoteError('CONFIG_UNAVAILABLE', 'This host cannot save plugin configuration.', {});
       const entry = editor.entries().find(row => row.fiber === this.ownerCtx.fiber);
-      if (entry === undefined) throw new RemoteError('CONFIG_UNAVAILABLE', 'The Worklog plugin row is not configurable.');
+      if (entry === undefined) throw new RemoteError('CONFIG_UNAVAILABLE', 'The Worklog plugin row is not configurable.', {});
       if (this.config.mode === 'synthetic') syntheticDirectory(input.dataDir);
       const directory = prepareDirectory({ dataDir: input.dataDir, ...(Object.hasOwn(input, 'initialize') ? { initialize: input.initialize } : {}) });
       await editor.edit(entry, current => ({ ...current, dataDir: directory.data_dir, timezone }));
@@ -123,11 +123,11 @@ class WorklogHost extends TypertRemoteService {
 
   async migrate(binding, input) {
     this.authorize(binding);
-    if (this.migrationTask !== null) throw new RemoteError('MAINTENANCE_BUSY', 'A database upgrade is already running.');
+    if (this.migrationTask !== null) throw new RemoteError('MAINTENANCE_BUSY', 'A database upgrade is already running.', {});
     try { object(input, ['writersStopped']); }
     catch (error) { throw remoteFailure(error); }
-    if (input.writersStopped !== true) throw new RemoteError('WRITERS_RUNNING', 'Close all other Worklog CLI and desktop writers before migration.');
-    if (this.ledger === null) throw new RemoteError('NOT_CONNECTED', 'Open the existing ledger before migration.');
+    if (input.writersStopped !== true) throw new RemoteError('WRITERS_RUNNING', 'Close all other Worklog CLI and desktop writers before migration.', {});
+    if (this.ledger === null) throw new RemoteError('NOT_CONNECTED', 'Open the existing ledger before migration.', {});
     const directory = this.config.dataDir;
     const closing = this.ledger.close();
     this.ledger = null;
@@ -174,5 +174,5 @@ function validateTimezone(value) {
 function remoteFailure(error) {
   if (error instanceof RemoteError) return error;
   const failure = publicError(error);
-  return new RemoteError(failure.code, failure.message);
+  return new RemoteError(failure.code, failure.message, {});
 }
