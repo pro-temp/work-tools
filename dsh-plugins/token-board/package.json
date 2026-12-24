@@ -20,12 +20,13 @@
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",
+    "./assets/*": "./lib/assets/*",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg"
   },
   "files": [
     "index.js", "service.mjs", "codex-quota.mjs", "quota-worker.mjs", "pricing.mjs", "client.js",
-    "cordis.patch.yml", "locale/en.json", "locale/zh.json", "icon.svg", "README.md", "PROVENANCE.md"
+    "lib/assets", "cordis.patch.yml", "locale/en.json", "locale/zh.json", "icon.svg", "README.md", "PROVENANCE.md"
   ],
   "scripts": {
     "check": "node --check index.js && node --check service.mjs && node --check codex-quota.mjs && node --check quota-worker.mjs && node --check pricing.mjs && node --check client.js",
