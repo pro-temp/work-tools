@@ -1,0 +1,3 @@
+- insert:
+    - id: shittim-theme
+      name: '@local/dsh-shittim-theme'

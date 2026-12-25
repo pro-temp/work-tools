@@ -1,0 +1,33 @@
+{
+  "name": "@local/dsh-shittim-theme",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Arona and Plana palettes with local mood halos for DeepSeek Harness",
+  "engines": { "dsh": "^0.3.0-rc.5" },
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.local.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": ["index.js", "client.local.js", "cordis.patch.yml", "locale/*.json", "icon.svg", "README.md"],
+  "scripts": {
+    "build": "node build.js",
+    "check": "node --check index.js && node --check client.js && node --check halo.js && node --check build.js && node --check client.local.js",
+    "prepack": "node -e \"throw new Error('Local artwork only; do not pack or redistribute')\""
+  },
+  "dsh": {
+    "bundle": { "patch": "./cordis.patch.yml" },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-chat",
+        "@deepseek-ai/dsh-client-ui-theme",
+        "@deepseek-ai/dsh-client-locale"
+      ]
+    }
+  }
+}
