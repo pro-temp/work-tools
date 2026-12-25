@@ -21,10 +21,11 @@ work-tools/
 │   ├── conversation-storage/           # 设备存储侧栏，查看占用并归档、恢复或删除会话
 │   ├── next-step-advisor/              # 回复末尾下一步建议 + /next 原生选项卡片
 │   └── shared-agent-skills/            # [已废弃] 旧版 ~/.agents/skills 桥接插件（AGY 已原生支持）
-├── dsh-plugins/                        # DeepSeek Harness 原生插件（5 个）
+├── dsh-plugins/                        # DeepSeek Harness 原生插件（6 个）
 │   ├── composer-predictions/            # 生成下一步建议，按 Tab 填入草稿
 │   ├── currency-converter/              # 多段汇率换算与行情缓存
 │   ├── port-monitor/                    # Windows 本地 TCP 端口与进程管理
+│   ├── shittim-theme/                   # 什亭之匣：蔚蓝档案双主题与动态光环
 │   ├── token-board/                     # 本机 Token 用量与 Codex 额度估算
 │   ├── worklog/                         # 本地 SQLite 工作台账和报告
 │   └── scripts/                         # 隔离的 DSH Host 检查
@@ -39,7 +40,9 @@ work-tools/
 
 ## 安装 DSH 插件
 
-在 DeepSeek Harness 的「插件 → 添加插件」中填入目标插件目录的绝对路径。例如在仓库根目录运行 `(Resolve-Path .\dsh-plugins\token-board).Path` 即可取得 Token 用量插件的路径。5 个插件均可单独安装，无需构建。功能、权限和数据说明见 [DSH 插件目录](dsh-plugins/README.md)。
+6 个插件均可单独安装。首次安装 [什亭之匣](dsh-plugins/shittim-theme/README.md) 前，请先按说明下载光环素材并构建。其余 5 个插件无需构建。
+
+在 DeepSeek Harness 的「插件 → 添加插件」中填入目标插件目录的绝对路径。例如在仓库根目录运行 `(Resolve-Path .\dsh-plugins\token-board).Path` 即可取得 Token 用量插件的路径。功能、权限和数据说明见 [DSH 插件目录](dsh-plugins/README.md)。
 
 ## 快速挂载（Windows）
 
