@@ -127,9 +127,9 @@ window.__ModuleLoader__.load({
         { duration: ended || heart ? 280 : 2600, iterations: ended || heart ? 1 : Infinity, easing: 'ease-in-out' })
         return () => motion.cancel()
       }, [reduced, ended, face, heart])
-      const title = heart ? t('loved') : t('heart', { mood: t(face) })
+      const label = heart ? t('loved') : t('heart', { mood: t(face) })
       return h('button', {
-        type: 'button', title, 'aria-label': `${t('turn', { turn: node.id })} · ${title}`,
+        type: 'button', 'aria-label': `${t('turn', { turn: node.id })} · ${label}`,
         style: { ...button, display: 'flex', width: 52, height: 32 },
         onClick: () => setHeart(Date.now()),
       }, halo(scheme, face, 46, 27, image))
@@ -191,7 +191,6 @@ window.__ModuleLoader__.load({
           const popoverId = React.useId()
           const menu = React.useRef(null)
           const toggle = React.useRef(null)
-          const title = `${t('theme')} · ${t(selected)}`
           function choose(id) {
             ctx.theme.setTheme(id)
             menu.current.hidePopover()
@@ -205,7 +204,7 @@ window.__ModuleLoader__.load({
             `),
             h('button', {
               ref: toggle, type: 'button', className: 'shittim-toggle', popoverTarget: popoverId,
-              title, 'aria-label': title, 'aria-haspopup': 'dialog',
+              'aria-label': `${t('theme')} · ${t(selected)}`, 'aria-haspopup': 'dialog',
               style: { ...button, width: wide ? 44 : 32, height: 32, gap: 2, flexShrink: 0 },
             }, h(Whale, { scheme, size: wide ? 30 : 26 }),
             wide && h('svg', { width: 8, height: 5, 'aria-hidden': true },
