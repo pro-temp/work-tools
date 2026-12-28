@@ -1,6 +1,6 @@
 # 本地端口
 
-在 Windows 版 DSH Desktop 的侧栏底部打开「本地端口」，查看正在监听的 TCP 端口和占用它们的进程。
+在 Windows 版 DSH Desktop 中，点击侧栏底部的网口图标，查看正在监听的 TCP 端口和占用它们的进程。DSH 0.4 展开侧栏时，图标在账号右侧，悬停可见「本地端口」。
 
 在 DSH 的「插件 → 添加插件」中选择 `dsh-plugins/port-monitor` 的绝对路径。设置项 `refreshSeconds` 控制刷新间隔，范围为 3 到 60 秒，默认 5 秒。关闭面板后停止轮询。
 

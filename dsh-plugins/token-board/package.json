@@ -1,14 +1,14 @@
 {
   "name": "token-board",
-  "version": "0.16.3",
+  "version": "0.16.4",
   "private": true,
   "type": "module",
   "description": "Local ccusage token statistics and Codex quota estimates, migrated from Token Pulse",
-  "engines": { "node": ">=24.21.0", "dsh": ">=0.2.1-rc.3 <0.3.0-0 || ^0.3.0-rc.2" },
+  "engines": { "node": ">=24.21.0", "dsh": ">=0.2.1-rc.3 <0.3.0-0 || ^0.3.0-rc.2 || ^0.4.0-rc.1" },
   "peerDependencies": {
-    "@deepseek-ai/dsh-host-authentication-desktop": "^0.3.0-rc.2",
-    "@deepseek-ai/dsh-host-authentication-token": "^0.3.0-rc.2",
-    "@deepseek-ai/dsh-typert-protocol": ">=0.2.1-rc.3 <0.3.0-0 || ^0.3.0-rc.2",
+    "@deepseek-ai/dsh-host-authentication-desktop": "^0.3.0-rc.2 || ^0.4.0-rc.1",
+    "@deepseek-ai/dsh-host-authentication-token": "^0.3.0-rc.2 || ^0.4.0-rc.1",
+    "@deepseek-ai/dsh-typert-protocol": ">=0.2.1-rc.3 <0.3.0-0 || ^0.3.0-rc.2 || ^0.4.0-rc.1",
     "@deepseek-ai/schemastery": "^3.18.5"
   },
   "peerDependenciesMeta": {

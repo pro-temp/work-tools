@@ -1,12 +1,12 @@
 {
   "name": "@local/dsh-composer-predictions",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "private": true,
   "type": "module",
   "description": "Suggest an editable follow-up above the DeepSeek Harness composer",
-  "engines": { "node": ">=24.21.0", "dsh": "^0.2.2-rc.5 || ^0.3.0-rc.2" },
+  "engines": { "node": ">=24.21.0", "dsh": "^0.2.2-rc.5 || ^0.3.0-rc.2 || ^0.4.0-rc.1" },
   "peerDependencies": {
-    "@deepseek-ai/dsh-typert-protocol": "^0.2.2-rc.5 || ^0.3.0-rc.2"
+    "@deepseek-ai/dsh-typert-protocol": "^0.2.2-rc.5 || ^0.3.0-rc.2 || ^0.4.0-rc.1"
   },
   "peerDependenciesMeta": {
     "@deepseek-ai/dsh-typert-protocol": { "optional": true }
@@ -28,6 +28,7 @@
       "immediately": true,
       "inject": [
         "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-input-trigger",
         "@deepseek-ai/dsh-client-ui-input-trigger",
         "@deepseek-ai/dsh-client-shortcuts",
         "@deepseek-ai/dsh-client-locale",

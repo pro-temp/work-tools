@@ -129,10 +129,30 @@ window.__ModuleLoader__.load({
       "status_changed": "Identity changed",
       "status_protected": "Protected"
     };
+    const entryCss = `
+      /* The two slot hosts are siblings in DSH 0.4. Keep the narrow rail in its native layout. */
+      [data-slot="sidebar"] :has(> * > [data-slot="sidebar.settings"]):has(> * > [data-slot="sidebar.footer.action"] .pm-entry[data-wide]) {
+        display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0; align-items: center; reading-flow: grid-rows;
+        & > :has(> [data-slot="sidebar.settings"]) { grid-area: 1 / 1; min-width: 0; }
+        & > :has(> [data-slot="sidebar.footer.action"]) {
+          grid-area: 1 / 2; display: flex; flex-flow: row nowrap; align-items: center; gap: 4px;
+          width: auto; padding: 0; margin-inline-end: var(--dsh-sidebar-inline-padding, 8px);
+        }
+      }
+      .pm-entry {
+        display: inline-flex; flex: none; align-items: center; justify-content: center;
+        width: 32px; height: 32px; padding: 0; border: 0; border-radius: 8px;
+        color: var(--dsw-alias-label-secondary); background: transparent; cursor: pointer;
+      }
+      .pm-entry:hover,.pm-entry[aria-expanded="true"] {
+        color: var(--dsw-alias-label-primary); background: var(--dsw-alias-interactive-bg-hover);
+      }
+      .pm-entry:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: -2px; }
+    `;
+
     const css = `
-      .pm-entry,.pm-button{font:inherit;color:var(--dsw-alias-label-primary);background:transparent;border:1px solid var(--dsw-alias-border-l2);border-radius:10px;padding:8px 12px;cursor:pointer}
-      .pm-entry{display:flex;align-items:center;gap:8px;border:0;width:100%;text-align:left}.pm-entry svg{flex:none}
-      .pm-button:hover,.pm-entry:hover{background:var(--dsw-alias-interactive-bg-hover)}.pm-button:disabled{opacity:.5;cursor:default}
+      .pm-button{font:inherit;color:var(--dsw-alias-label-primary);background:transparent;border:1px solid var(--dsw-alias-border-l2);border-radius:10px;padding:8px 12px;cursor:pointer}
+      .pm-button:hover{background:var(--dsw-alias-interactive-bg-hover)}.pm-button:disabled{opacity:.5;cursor:default}
       .pm-danger{color:var(--dsw-alias-state-error-primary);border-color:var(--dsw-alias-state-error-primary)}.pm-small{padding:4px 10px}
       .pm-dialog{box-sizing:border-box;color:var(--dsw-alias-label-primary);background:var(--dsw-alias-bg-layer-2);border:1px solid var(--dsw-alias-border-l2);border-radius:20px;width:min(1100px,calc(100vw - 40px));max-height:calc(100vh - 80px);padding:24px;overflow:auto;font:14px/1.5 inherit}
       .pm-dialog::backdrop{background:var(--dsw-alias-bg-mask-1)}.pm-header,.pm-toolbar,.pm-actions{display:flex;align-items:center;gap:12px;flex-wrap:wrap}.pm-header{justify-content:space-between}.pm-header h2{font-size:20px;margin:0}
@@ -371,10 +391,12 @@ window.__ModuleLoader__.load({
             return result.value;
           },
         };
-        function Entry(props) {
+        function Entry({ wide }) {
           const opened = React.useSyncExternalStore(controller.subscribe, controller.snapshot);
-          return h(React.Fragment, null, h('style', null, css), h('button', { className: 'pm-entry', type: 'button', onClick: controller.show, 'aria-label': t('title'), 'aria-haspopup': 'dialog', 'aria-expanded': opened },
-            h(Glyph), props.wide === true && h('span', null, t('title'))));
+          return h(React.Fragment, null, h('style', null, entryCss), h('button', {
+            className: 'pm-entry', type: 'button', 'data-wide': wide ? '' : undefined, onClick: controller.show,
+            title: t('title'), 'aria-label': t('title'), 'aria-haspopup': 'dialog', 'aria-expanded': opened,
+          }, h(Glyph)));
         }
         function Overlay() {
           const opened = React.useSyncExternalStore(controller.subscribe, controller.snapshot);

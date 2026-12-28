@@ -4,7 +4,7 @@ DSH 回答后，在空输入框上方显示一条可能的追问。点击建议�
 
 ## 使用
 
-在 DSH 的「插件 → 添加插件」中选择 `dsh-plugins/composer-predictions` 的绝对路径。自定义配置需要启用 `dsh-session-turn-outline`。
+在 DSH 的「插件 → 添加插件」中选择 `dsh-plugins/composer-predictions` 的绝对路径。自定义配置需要启用 `dsh-session-turn-outline`。从 0.4 起，自定义 Web 组合还需同时挂载输入触发服务 `@deepseek-ai/dsh-client-input-trigger` 和候选菜单 `@deepseek-ai/dsh-client-ui-input-trigger`。标准组合已包含两者。
 
 - 只对当前普通会话中新完成的回复生成建议。打开历史记录、子代理回复、失败或中断的回合不会触发预测。
 - 开始打字、添加附件或切换会话会收起本轮建议。已有草稿或待发送消息时，插件会保留原内容。

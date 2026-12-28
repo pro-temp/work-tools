@@ -47,6 +47,7 @@ async function main() {
     await first;
     const invoke=(method,args,peer=browser)=>root.typertGateway.invoke({namespace:'worklog',method,args,peer});
     const connection=await invoke('connect',{});
+    assert.equal(connection.version, require('../worklog/package.json').version);
     assert.equal(connection.ready,true);
     assert.equal(connection.info.schema_version,3);
     assert.equal(visibleTools().some(tool=>tool.name.startsWith('worklog_')),false);

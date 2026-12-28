@@ -82,8 +82,8 @@ async function main() {
     // Boundary: owner-only, local browser peer only, exact parameters.
     await assert.rejects(invoke('settings', {}, new Peer(root, { principal: { kind: 'owner' } })), { code: 'currency-converter/ui-required' });
     await assert.rejects(invoke('settings', {}, new Peer(root, { principal: { kind: 'test-guest' } })), { code: 'remote-access/denied' });
-    if (root.get('connection.authentication') !== undefined) {
-      // DSH 0.3 gives each login a separate Peer. Exercise the Host binding without an HTTP server.
+    if (browser.id !== root.connection.browserPeer.id) {
+      // DSH 0.3+ gives each login a separate Peer. Exercise the Host binding without an HTTP server.
       const devices = await root.plugin(runtime('@deepseek-ai/dsh-device-hub').default, { browserProfileRecognition: false });
       const provider = await root.plugin(runtime('@deepseek-ai/dsh-host-authentication-token'), { logoutRealm: 'fixture' });
       const peer = provider.ctx.connection.createPeer({ principal: { kind: 'owner' } });

@@ -4,7 +4,7 @@ window.__ModuleLoader__.load({
     const React = require('react')
     const h = React.createElement
     const ns = 'shittim-theme'
-    const frames = __LOCAL_FRAMES__
+    const sprites = __LOCAL_SPRITES__
     /* LOCAL_DEFINITION */
 
     const colors = (light, dark) => ({ light, dark })
@@ -49,7 +49,7 @@ window.__ModuleLoader__.load({
 
     function halo(scheme, mood, width, height, ref) {
       return h('img', {
-        ref, src: frames[scheme][mood], alt: '', draggable: false, width, height,
+        ref, src: sprites[scheme][mood], alt: '', draggable: false, width, height,
         style: {
           pointerEvents: 'none', display: 'block', objectFit: 'contain',
           filter: `drop-shadow(0 1px 2px ${scheme === 'dark' ? '#fa61964f' : '#078bd448'})`,
@@ -57,21 +57,11 @@ window.__ModuleLoader__.load({
       })
     }
 
-    // A compact faceted whale doubles as the theme control beside Settings.
-    function Whale({ scheme, size }) {
-      const [blue, sky, sea, white, pink] = scheme === 'dark'
-        ? ['#8475bf', '#d8a9fe', '#afa4fb', '#edddff', '#ff85ae']
-        : ['#1188ce', '#53dafa', '#20b9f1', '#ffffff', '#13acee']
-      return h('svg', { width: size, height: size * 0.72, viewBox: '0 0 82 59', 'aria-hidden': true },
-        h('path', { fill: blue, d: 'M3 34 11 20 25 15 40 20 49 28 61 26 68 16 72 17 66 31 54 41 35 47 19 46 9 42Z' }),
-        h('path', { fill: sky, d: 'M3 34 11 20 22 32 25 15 40 20 36 34 49 28 61 26 54 36 36 34Z' }),
-        h('path', { fill: sea, d: 'M11 20 25 15 22 32ZM22 32 40 20 36 34ZM54 36 61 26 68 16 66 31ZM22 32 36 34 35 47Z' }),
-        h('path', { fill: white, d: 'M3 34 22 32 19 46 9 42ZM19 46 22 32 35 47Z' }),
-        h('path', { fill: blue, d: 'M22 32 39 39 46 47 38 53Z' }),
-        h('path', { fill: pink, d: 'M68 18 59 14 54 7 63 8 69 13 74 7 82 6 76 14Z' }),
-        h('circle', { cx: 14, cy: 29, r: 2.8, fill: '#193651' }),
-        h('circle', { cx: 14.5, cy: 28, r: 1, fill: white }),
-        h('path', { fill: sky, d: 'M6 6 7 10 11 11 7 12 6 16 5 12 1 11 5 10ZM65 40 66 43 69 44 66 45 65 48 64 45 61 44 64 43Z' }))
+    function Whale({ size }) {
+      return h('img', {
+        src: sprites.whale, alt: '', draggable: false, width: size, height: size,
+        style: { display: 'block', objectFit: 'contain', pointerEvents: 'none' },
+      })
     }
 
     function Header({ useTheme, useMediaQuery }) {
@@ -198,31 +188,46 @@ window.__ModuleLoader__.load({
           }
           return h(React.Fragment, null,
             h('style', null, `
-              .shittim-choice:hover,.shittim-toggle:hover { background:var(--dsw-alias-bg-layer-2) !important }
+              /* Each bundle can be installed alone. Only arrange the two wide footer slots. */
+              [data-slot="sidebar"] :has(> * > [data-slot="sidebar.settings"]):has(> * > [data-slot="sidebar.footer.action"] .shittim-toggle[data-wide]) {
+                display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0; align-items: center; reading-flow: grid-rows;
+                & > :has(> [data-slot="sidebar.settings"]) { grid-area: 1 / 1; min-width: 0; }
+                & > :has(> [data-slot="sidebar.footer.action"]) {
+                  grid-area: 1 / 2; display: flex; flex-flow: row nowrap; align-items: center; gap: 4px;
+                  width: auto; padding: 0; margin-inline-end: var(--dsh-sidebar-inline-padding, 8px);
+                }
+              }
+              .shittim-toggle:hover,.shittim-toggle:has(+ .shittim-menu:popover-open) {
+                background:var(--dsw-alias-interactive-bg-hover) !important;
+              }
+              .shittim-menu {
+                --shittim-menu-width: min(244px, 100vw - 24px);
+                position: fixed; position-anchor: auto; inset: auto auto 58px 12px; margin: 0; width: var(--shittim-menu-width);
+                bottom: calc(anchor(top, 50px) + 8px);
+                left: max(12px, anchor(right, 0px) - var(--shittim-menu-width));
+              }
+              .shittim-choice:hover { background:var(--dsw-alias-bg-layer-2) !important }
               .shittim-choice:focus-visible,.shittim-toggle:focus-visible { outline:2px solid var(--dsw-alias-brand-primary) }
               .shittim-choice[aria-pressed=true] { color:var(--dsw-alias-brand-primary) !important; background:var(--dsw-alias-bg-layer-2) !important }
             `),
             h('button', {
               ref: toggle, type: 'button', className: 'shittim-toggle', popoverTarget: popoverId,
-              'aria-label': `${t('theme')} · ${t(selected)}`, 'aria-haspopup': 'dialog',
-              style: { ...button, width: wide ? 44 : 32, height: 32, gap: 2, flexShrink: 0 },
-            }, h(Whale, { scheme, size: wide ? 30 : 26 }),
-            wide && h('svg', { width: 8, height: 5, 'aria-hidden': true },
-              h('path', { d: 'M1 4 4 1 7 4', fill: 'none', stroke: 'currentColor', strokeWidth: 1.3 }))),
+              'data-wide': wide ? '' : undefined, 'aria-label': `${t('theme')} · ${t(selected)}`, 'aria-haspopup': 'dialog',
+              style: { ...button, width: 32, height: 32, flexShrink: 0, outlineOffset: -2 },
+            }, h(Whale, { size: 24 })),
             h('div', {
-              ref: menu, id: popoverId, popover: 'auto', role: 'dialog', 'aria-label': t('theme'),
+              ref: menu, id: popoverId, className: 'shittim-menu', popover: 'auto', role: 'dialog', 'aria-label': t('theme'),
               style: {
-                position: 'fixed', inset: 'auto auto 58px 12px', margin: 0, boxSizing: 'border-box',
-                maxHeight: 'calc(100dvh - 72px)', overflow: 'auto', width: 'min(244px, 100vw - 24px)',
+                boxSizing: 'border-box', maxHeight: 'calc(100dvh - 72px)', overflow: 'auto',
                 padding: 8, border, borderRadius: 15, fontSize: 14, fontFamily: 'inherit',
                 color: 'var(--dsw-alias-label-primary)', background: 'var(--dsw-alias-bg-overlay)',
                 boxShadow: '0 8px 28px color-mix(in srgb, var(--dsw-alias-label-primary) 12%, transparent)',
               },
             },
             h('div', { style: { display: 'flex', alignItems: 'center', gap: 10, padding: '6px 9px 12px' } },
-              h('span', { style: { position: 'relative', display: 'flex', paddingTop: 10 } },
-                h('span', { style: { position: 'absolute', top: 0, left: 8 } }, halo(scheme, 'normal', 20, 12)),
-                h(Whale, { scheme, size: 45 })),
+              h('span', { style: { display: 'flex', flexDirection: 'column', alignItems: 'center' } },
+                halo(scheme, 'normal', 20, 12),
+                h(Whale, { size: 36 })),
               h('strong', null, t('title'))),
             ['light', 'dark', 'system'].map(id => h('button', {
               key: id, type: 'button', className: 'shittim-choice', 'aria-pressed': selected === id,

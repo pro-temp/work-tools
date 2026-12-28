@@ -1,4 +1,4 @@
-"""Extract halo sprites from local AronaNote sheets. See README for revision."""
+"""Extract the whale and halo sprites from local AronaNote sheets. See README for revision."""
 
 from hashlib import sha256
 from io import BytesIO
@@ -46,11 +46,31 @@ def separate(sprite):
     sprite.putalpha(sprite.getchannel('A').point(lambda a: 0 if a <= 24 else a))
 
 
-def extract(source, output, filename, checksum, scheme, bounds):
+def load_sheet(source, filename, checksum):
     raw = (source / filename).read_bytes()
     if sha256(raw).hexdigest() != checksum:
         raise ValueError(f'{filename} does not match the documented atlas revision')
-    sheet = Image.open(BytesIO(raw)).convert('RGBA')
+    return Image.open(BytesIO(raw)).convert('RGBA')
+
+
+def save_sprite(sprite, path):
+    # Remove RGB bleed from fully transparent texels before saving a standalone PNG.
+    sprite.paste((0, 0, 0, 0), (0, 0, *sprite.size), sprite.getchannel('A').point(lambda a: 255 if not a else 0))
+    box = sprite.getbbox()
+    if not box:
+        raise ValueError(f'Empty sprite: {path.name}')
+    sprite.crop(box).save(path, optimize=True)
+
+
+def extract_whale(sheet, output):
+    # R_Acc_Pattern_01 in arona_spr.atlas. The whale touches all four edges.
+    sprite = sheet.crop((1082, 941, 1082 + 99, 941 + 101))
+    # Only the neighboring sprite occupies the lower-left corner of this packed rectangle.
+    sprite.paste((0, 0, 0, 0), (0, 91, 24, 101))
+    save_sprite(sprite, output / 'whale.png')
+
+
+def extract_halos(sheet, output, scheme, bounds):
     for mood, (x, y, w, h, rotated) in bounds.items():
         width, height = (h, w) if rotated else (w, h)
         sprite = sheet.crop((x, y, x + width, y + height))
@@ -58,17 +78,15 @@ def extract(source, output, filename, checksum, scheme, bounds):
             sprite = sprite.transpose(Image.Transpose.ROTATE_270)
         if scheme == 'dark':
             separate(sprite)
-        # Remove RGB bleed from transparent texels before saving a standalone PNG.
-        sprite.paste((0, 0, 0, 0), (0, 0, w, h), sprite.getchannel('A').point(lambda a: 255 if not a else 0))
-        box = sprite.getbbox()
-        if not box:
-            raise ValueError(f'Empty sprite: {scheme}-{mood}')
-        sprite.crop(box).save(output / f'{scheme}-{mood}.png', optimize=True)
+        save_sprite(sprite, output / f'{scheme}-{mood}.png')
 
 
 if __name__ == '__main__':
     source = Path(sys.argv[1])
     output = Path(__file__).parent / '.local'
     output.mkdir(exist_ok=True)
-    extract(source, output, 'arona_spr.png', '4245264c6604f9a1602d0e88024934fdc601280a394fb483562a8119d508dd1e', 'light', ARONA)
-    extract(source, output, 'NP0035_spr.png', '25e2981c2f38ccaf6783feeee7da338d25ff2e8cbefa9b9007f8a4849aae3271', 'dark', PLANA)
+    arona = load_sheet(source, 'arona_spr.png', '4245264c6604f9a1602d0e88024934fdc601280a394fb483562a8119d508dd1e')
+    plana = load_sheet(source, 'NP0035_spr.png', '25e2981c2f38ccaf6783feeee7da338d25ff2e8cbefa9b9007f8a4849aae3271')
+    extract_whale(arona, output)
+    extract_halos(arona, output, 'light', ARONA)
+    extract_halos(plana, output, 'dark', PLANA)

@@ -20,11 +20,14 @@ const initializers = [];
 
 const requireHost = createRequire(import.meta.url);
 
-// DSH 0.3 issues a Peer per login. Check the Host provider that owns the scope,
+// DSH 0.3+ issues a Peer per login. Check the Host provider that owns the scope,
 // never a caller-supplied label. Token API owners have no browser login binding.
 function isWindowPeer(ctx, peer) {
   if (peer.signal.aborted) return false;
-  if (ctx.get('connection.authentication') === undefined) return peer.id === ctx.connection.browserPeer.id;
+  // 0.4 uses a colon, 0.3 a dot. Only 0.2 uses the shared browser Peer.
+  if (ctx.get('connection:authentication') === undefined && ctx.get('connection.authentication') === undefined) {
+    return peer.id === ctx.connection.browserPeer.id;
+  }
   const issuer = peer.ctx.fiber.parent.fiber.runtime;
   if (issuer === null) return false;
   if (issuer.name === 'host-authentication-desktop') {
@@ -73,7 +76,7 @@ class WorklogHost extends TypertRemoteService {
   async connect() {
     this.authorize();
     return {
-      version: '0.2.1', binding: this.binding, mode: this.config.mode, timezone: this.config.timezone,
+      version: '0.2.2', binding: this.binding, mode: this.config.mode, timezone: this.config.timezone,
       data_dir: this.config.dataDir, ready: this.ledger !== null, error: this.openError,
       info: this.ledger === null ? null : await this.ledger.info(),
       canPickDirectory: this.ownerCtx.get('directoryPicker') !== undefined,
