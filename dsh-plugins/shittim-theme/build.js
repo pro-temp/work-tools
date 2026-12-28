@@ -1,14 +1,17 @@
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { createHaloDefinition } from './halo.js'
 
-const local = path => new URL(path, import.meta.url)
+// The setup command stages a fresh bundle. A manual build uses this plugin directory.
+const output = process.argv[2] || fileURLToPath(new URL('.', import.meta.url))
 
 function loadSprite(name) {
-  const path = `.local/${name}.png`
-  if (!existsSync(local(path))) {
-    throw new Error(`缺少 ${path}。请按 README.md 准备两张原图，执行 python prepare.py .local/source 提取鲸鱼和光环后重新构建。`)
+  const path = join(output, '.local', `${name}.png`)
+  if (!existsSync(path)) {
+    throw new Error(`缺少 ${path}。请按 README.md 运行 setup.cmd 或 python3 prepare.py --setup。`)
   }
-  return `data:image/png;base64,${readFileSync(local(path)).toString('base64')}`
+  return `data:image/png;base64,${readFileSync(path).toString('base64')}`
 }
 
 const sprites = { whale: loadSprite('whale'), light: {}, dark: {} }
@@ -19,7 +22,7 @@ for (const scheme of ['light', 'dark']) {
 }
 
 // The installed client is local, self-contained and never contacts an asset server.
-const source = readFileSync(local('client.js'), 'utf8')
+const source = readFileSync(new URL('client.js', import.meta.url), 'utf8')
 const client = source.replace('/* LOCAL_DEFINITION */', () => createHaloDefinition.toString())
   .replace('__LOCAL_SPRITES__', () => JSON.stringify(sprites))
-writeFileSync(local('client.local.js'), client)
+writeFileSync(join(output, 'client.local.js'), client)

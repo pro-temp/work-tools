@@ -40,7 +40,7 @@ work-tools/
 
 ## 安装 DSH 插件
 
-6 个插件均可单独安装。首次安装 [什亭之匣](dsh-plugins/shittim-theme/README.md) 前，请先按说明下载角色图集，在本地提取小鲸鱼和光环并构建。其余 5 个插件无需构建。
+6 个插件均可单独安装。让 AI 安装或更新 [什亭之匣](dsh-plugins/shittim-theme/README.md) 时，先在仓库根目录运行 `.\dsh-plugins\shittim-theme\setup.cmd`（Windows）或 `python3 dsh-plugins/shittim-theme/prepare.py --setup`（macOS / Linux）。脚本自动下载图集、裁切素材并构建，成功后输出插件绝对路径。其余 5 个插件无需构建。
 
 在 DeepSeek Harness 的「插件 → 添加插件」中填入目标插件目录的绝对路径。例如在仓库根目录运行 `(Resolve-Path .\dsh-plugins\token-board).Path` 即可取得 Token 用量插件的路径。功能、权限和数据说明见 [DSH 插件目录](dsh-plugins/README.md)。
 

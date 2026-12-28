@@ -1,2 +1,3 @@
 # Preserve the exact bytes covered by the Worklog SHA-256 manifest.
 worklog/core/* text eol=lf
+shittim-theme/setup.cmd text eol=crlf

@@ -9,13 +9,13 @@
 | [下一步建议](composer-predictions/README.md) | 0.1.2 | 根据当前回复生成可编辑的追问草稿 | 每次预测会额外调用一次本轮模型 |
 | [汇率换算](currency-converter/README.md) | 0.1.1 | 多段货币换算、反转路线和汇率缓存 | 参考汇率可直接使用，实时行情需要自己的密钥 |
 | [本地端口](port-monitor/README.md) | 0.1.2 | 查看 TCP 监听端口，按进程单独或批量结束 | 仅 Windows，确认后会强制结束进程及其子进程 |
-| [什亭之匣 · 蔚蓝档案主题](shittim-theme/README.md) | 0.1.2 | 点击阿罗娜的小鲸鱼切换浅色、深色或跟随系统，光环随会话状态变化 | 仓库不含角色素材，首次安装前需下载图集并在本机构建 |
+| [什亭之匣 · 蔚蓝档案主题](shittim-theme/README.md) | 0.1.2 | 点击阿罗娜的小鲸鱼切换浅色、深色或跟随系统，光环随会话状态变化 | 安装或更新前先运行主题准备脚本 |
 | [Token 用量与 Codex 额度](token-board/README.md) | 0.16.4 | 按来源、模型和日期统计本机用量，估算额度 | 查询使用本地日志，安装或升级 ccusage 会联网 |
 | [Worklog 工作台账](worklog/README.md) | 0.2.2 | 记录任务、成果，生成周报和月报，管理备份 | 首次使用需自行选择本地数据目录 |
 
 ## 安装
 
-1. 克隆本仓库或下载并解压源码，保留完整的插件目录。安装什亭之匣时，先按[素材下载与构建说明](shittim-theme/README.md)生成本地客户端。其余插件无需运行 `npm install` 或构建命令。
+1. 克隆本仓库或下载并解压源码，保留完整的插件目录。安装或更新[什亭之匣](shittim-theme/README.md)时，先从仓库根目录运行 `.\dsh-plugins\shittim-theme\setup.cmd`（Windows）或 `python3 dsh-plugins/shittim-theme/prepare.py --setup`（macOS / Linux）。退出码为 0 后可直接用输出的路径。其余插件无需运行 `npm install` 或构建命令。
 2. 在仓库根目录用 PowerShell 获取目标插件的绝对路径。例如安装 Token 用量插件时运行下方命令。
 3. 在 DSH 的「插件 → 添加插件」中填入该路径，安装并启用。安装其他插件时选择对应子目录。
 
