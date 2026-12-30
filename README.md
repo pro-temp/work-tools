@@ -6,7 +6,7 @@
 
 ```text
 work-tools/
-├── skills/                             # 自建跨 Agent Skills（8 个）
+├── skills/                             # 自建跨 Agent Skills（9 个）
 │   ├── business-frontend-ai-navigation/ # 业务前端仓库 AI 导航改造
 │   ├── codex-loop/                     # Antigravity + Codex 双向协作闭环
 │   ├── confluence-flow/                # Confluence 知识库读写与维护 CLI
@@ -14,6 +14,7 @@ work-tools/
 │   ├── gpt-dragon-image/               # GPT 白龙娘角色绘图与验收
 │   ├── instruction-audit/              # AGENTS.md / CLAUDE.md / SKILL.md 指令审计与精简
 │   ├── jira-flow/                      # Jira 工单查询/创建/流转 CLI
+│   ├── mobile-use/                     # ADB 连接、查看与操作 Android 设备
 │   └── usage-query/                    # 自然语言查询本地 ccusage Token 用量
 ├── agy-plugins/                        # 自建 Antigravity（AGY）插件（4 个受管理挂载，1 个已废弃）
 │   ├── codex-loop-viewer/              # 右侧栏 Sidecar：实时原样查看 codex-loop 交互
@@ -61,13 +62,14 @@ pwsh -File .\scripts\install.ps1 -Check
 ```
 
 - 挂载脚本只管理 Skills、AGY 插件和规则。它会跳过 DSH 插件，已经安装的其他 Skill 和插件不受影响。
+- [mobile-use](skills/mobile-use/SKILL.md) 的辅助脚本使用 Node.js 20.19+。挂载时不会安装 ADB。操作手机时优先复用已有 ADB 和配对，仅在缺少 ADB 且用户同意后下载 Google Platform-Tools 并配置用户 PATH。
 - `agy-plugins/shared-agent-skills` 已废弃（Antigravity App v2.36.0+ / CLI v1.5.16+ 已原生发现 `~/.agents/skills/`），`scripts/install.ps1` 会跳过该目录不再挂载，详见 [shared-agent-skills/README.md](agy-plugins/shared-agent-skills/README.md)。
 
 ## 本地映射对照
 
 | 类型 | 仓库路径 | 本机运行目录 |
 | --- | --- | --- |
-| 通用 Skills（7 个） | `skills/<name>` | `~/.agents/skills/<name>` |
+| 通用 Skills（8 个） | `skills/<name>` | `~/.agents/skills/<name>` |
 | `codex-loop` Skill | `skills/codex-loop` | `~/.gemini/config/skills/codex-loop`（`~/.agents/skills/codex-loop` 软链指向此处） |
 | AGY 插件（4 个受管理挂载） | `agy-plugins/<name>` | `~/.gemini/config/plugins/<name>`（跳过已废弃的 `shared-agent-skills`） |
 | 跨 Agent 全局规则 | `rules/agents/AGENTS.md`（及 `ATTRIBUTION.md`） | `~/.agents/AGENTS.md`（`GEMINI.md` / `.codex/AGENTS.md` 软链至此，Claude `CLAUDE.md` 引用至此） |
