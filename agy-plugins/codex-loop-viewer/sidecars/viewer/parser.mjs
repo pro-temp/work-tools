@@ -11,7 +11,6 @@ import {
 } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import readline from 'node:readline';
 import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import zlib from 'node:zlib';
@@ -36,9 +35,14 @@ const INJECTED_USER_PREFIXES = [
   '<user_instructions>',
 ];
 
-const statusJsonCache = new Map(); // path -> { stamp, data }
+// A full index currently spans more JSON files than the old shared 256-entry cache.
+const indexCache = new Map();
+const statusJsonCache = new Map();
+const gateIndexCache = new Map(); // Only list and batch metadata, never raw review output.
+const gateDetailCache = new Map();
 const eventsStreamCache = new Map(); // path -> { offset, size, mtimeMs, partialLine, decoder, state }
-const rolloutCache = new Map(); // path -> { stamp, parsed }
+const rolloutCache = new Map(); // path -> last complete snapshot and optional plain JSONL cursor
+const rolloutReads = new Map();
 const rolloutPathIndexCache = new Map(); // sid -> { path, checkedAt }
 const runRegistry = new Map(); // runId -> discovered entry
 const BATCH_GATE_SEARCH = Symbol('batch gate search'); // keep discovery roots off the wire
@@ -119,7 +123,10 @@ function statInfo(path) {
   if (!path) return null;
   try {
     const s = statSync(path);
-    return { mtimeMs: s.mtimeMs, size: s.size, isDir: s.isDirectory(), isFile: s.isFile() };
+    return {
+      mtimeMs: s.mtimeMs, size: s.size, isDir: s.isDirectory(), isFile: s.isFile(),
+      identity: `${s.dev}:${s.ino}:${s.birthtimeMs}`,
+    };
   } catch {
     return null;
   }
@@ -136,8 +143,8 @@ function safeReaddir(dir) {
 function resolveContainedFile(rootDir, candidatePath) {
   if (!rootDir || !candidatePath) return null;
   try {
-    const rootReal = realpathSync(rootDir);
-    const targetReal = realpathSync(candidatePath);
+    const rootReal = realpathSync.native(rootDir);
+    const targetReal = realpathSync.native(candidatePath);
     const st = statSync(targetReal);
     if (!st.isFile()) return null;
     return isPathInside(rootReal, targetReal) ? targetReal : null;
@@ -154,21 +161,23 @@ function readFullUtf8(path) {
   }
 }
 
-function readCachedJson(path) {
+function readCachedJson(path, cache = statusJsonCache, limit = 512, project = null) {
   const st = statInfo(path);
   if (!st?.isFile || st.size === 0) return null;
   const stamp = `${st.mtimeMs}:${st.size}`;
-  const cached = statusJsonCache.get(path);
+  const cached = cache.get(path);
   if (cached && cached.stamp === stamp) return cached.data;
   const raw = readFullUtf8(path);
   if (!raw || !raw.trim()) return null;
+  let value;
   try {
-    const data = JSON.parse(raw);
-    setBounded(statusJsonCache, path, { stamp, data }, 256);
-    return data;
+    value = JSON.parse(raw);
   } catch {
     return null;
   }
+  const data = project ? project(value) : value;
+  setBounded(cache, path, { stamp, data }, limit);
+  return data;
 }
 
 function isPidAlive(pid) {
@@ -216,25 +225,49 @@ function validateRolloutRealpath(roots, candidatePath, sidLower) {
   return null;
 }
 
-function findRolloutInTree(rootDir, sidLower) {
-  if (!statInfo(rootDir)?.isDir) return null;
+// Build an index only on the first stale/missing hint in a discovery pass. Detail
+// and Raw lookups for one session can still stop at the first validated match.
+function* rolloutFiles(rootDir) {
   const stack = [rootDir];
-  while (stack.length > 0) {
+  while (stack.length) {
     const cur = stack.pop();
     for (const e of safeReaddir(cur)) {
-      const full = join(cur, e.name);
       if (e.isDirectory()) {
-        stack.push(full);
-      } else if (e.isFile() && matchesRolloutFilename(full, sidLower)) {
-        const contained = resolveContainedFile(rootDir, full);
-        if (contained && matchesRolloutFilename(contained, sidLower)) return contained;
+        stack.push(join(cur, e.name));
+      } else if (e.isFile() && /^rollout-/i.test(e.name)) {
+        const match = /-([0-9a-f-]{36})\.jsonl(?:\.zst)?$/i.exec(e.name);
+        if (match) yield [match[1].toLowerCase(), join(cur, e.name)];
       }
+    }
+  }
+}
+
+function findRolloutInTree(rootDir, sidLower, byRoot) {
+  if (byRoot && !byRoot.has(rootDir)) {
+    const paths = new Map();
+    for (const [sid, path] of rolloutFiles(rootDir)) {
+      if (!paths.has(sid)) paths.set(sid, []);
+      paths.get(sid).push(path);
+    }
+    byRoot.set(rootDir, paths);
+  }
+
+  if (byRoot) {
+    for (const path of byRoot.get(rootDir).get(sidLower) || []) {
+      const found = validateRolloutRealpath([rootDir], path, sidLower);
+      if (found) return found;
+    }
+  } else {
+    for (const [sid, path] of rolloutFiles(rootDir)) {
+      if (sid !== sidLower) continue;
+      const found = validateRolloutRealpath([rootDir], path, sidLower);
+      if (found) return found;
     }
   }
   return null;
 }
 
-export function resolveRolloutBySessionId(sessionId, hintPath = null) {
+export function resolveRolloutBySessionId(sessionId, hintPath = null, byRoot = null) {
   if (!UUID_RE.test(sessionId || '')) return null;
   const sidLower = sessionId.toLowerCase();
   const roots = getCodexSessionRoots();
@@ -258,7 +291,7 @@ export function resolveRolloutBySessionId(sessionId, hintPath = null) {
   }
 
   for (const root of roots) {
-    const found = findRolloutInTree(root, sidLower);
+    const found = findRolloutInTree(root, sidLower, byRoot);
     if (found) {
       setBounded(rolloutPathIndexCache, sidLower, { path: found, checkedAt: Date.now() }, 256);
       return found;
@@ -287,8 +320,7 @@ function extractTitleFromPrompt(text) {
   return '';
 }
 
-function listStatusFilesInDir(dir) {
-  const entries = safeReaddir(dir);
+function listStatusFilesInDir(dir, entries = safeReaddir(dir)) {
   const out = [];
   for (const e of entries) {
     if (e.isFile() && e.name.endsWith('.status.json')) {
@@ -309,7 +341,7 @@ function scanRunRoots(appDataDir, conversationId, addRun) {
   const gateDirs = new Set();
   function scan(dir, depth, seedMeta) {
     const entries = safeReaddir(dir);
-    if (entries.some(isStatusFile)) addRun?.(dir, seedMeta);
+    if (entries.some(isStatusFile)) addRun?.(dir, seedMeta, entries);
     else if (entries.some((e) => e.isFile() && e.name === 'gate-state.json')) gateDirs.add(dir);
     if (depth > 0) {
       for (const e of entries) {
@@ -356,7 +388,7 @@ function pathMatchesAnyWorkspace(workDir, workspacePaths) {
   return false;
 }
 
-function resolveTurnFiles(runDir, turnId, statusData, isFirstTurn) {
+function resolveTurnFiles(runDir, turnId, statusData, isFirstTurn, byRoot = null) {
   const files = {
     status: resolveContainedFile(runDir, join(runDir, `${turnId}.status.json`)),
     events: resolveContainedFile(runDir, join(runDir, `${turnId}.events.jsonl`)),
@@ -387,7 +419,7 @@ function resolveTurnFiles(runDir, turnId, statusData, isFirstTurn) {
   }
 
   if (isConfirmedSessionStatus(statusData)) {
-    files.rollout = resolveRolloutBySessionId(statusData.session_id, statusData.native_session);
+    files.rollout = resolveRolloutBySessionId(statusData.session_id, statusData.native_session, byRoot);
   }
   return files;
 }
@@ -437,8 +469,7 @@ function isCodexLoopStatusData(d) {
   return d.state === 'running' && Number.isInteger(d.runner_pid) && d.runner_pid > 0;
 }
 
-function readStatusRecordsInDir(dir) {
-  const statusFiles = listStatusFilesInDir(dir);
+function readStatusRecordsInDir(dir, statusFiles = listStatusFilesInDir(dir)) {
   const records = [];
   for (const sf of statusFiles) {
     const data = readCachedJson(sf.path);
@@ -452,6 +483,16 @@ function readStatusRecordsInDir(dir) {
     return a.file.name.localeCompare(b.file.name);
   });
   return records;
+}
+
+function readGateIndex(path) {
+  return readCachedJson(path, gateIndexCache, 512, (state) => ({
+    batchId: state?.batch_id,
+    updatedMs: Date.parse(state?.updated_at) || 0,
+    placeholder: state?.snapshot_id === null && state.final_status === 'pending_score'
+      && Array.isArray(state.third_party_reviews) && state.third_party_reviews.length === 0,
+    summary: summarizeGate(state),
+  }));
 }
 
 function indexBatchGates(search, scannedDirs, parents = search.parents) {
@@ -468,14 +509,13 @@ function indexBatchGates(search, scannedDirs, parents = search.parents) {
     if (search.runDirs.has(normPath(dir))) continue;
     const path = resolveContainedFile(dir, join(dir, 'gate-state.json'));
     if (!path) continue;
-    const state = readCachedJson(path);
-    if (typeof state?.batch_id !== 'string' || !state.batch_id.trim()) continue;
+    const gate = readGateIndex(path);
+    if (typeof gate?.batchId !== 'string' || !gate.batchId.trim()) continue;
     // A sibling outside the scratch/temp scan can itself be another subtask.
     if (!scannedDirs.has(dir) && safeReaddir(dir).some(isStatusFile)) continue;
-    if (!byBatch.has(state.batch_id)) byBatch.set(state.batch_id, []);
-    byBatch.get(state.batch_id).push({
-      dir, conversationId: inferConversationFromRunDir(dir, search.appDataDir),
-      updatedMs: Date.parse(state.updated_at) || 0,
+    if (!byBatch.has(gate.batchId)) byBatch.set(gate.batchId, []);
+    byBatch.get(gate.batchId).push({
+      dir, conversationId: inferConversationFromRunDir(dir, search.appDataDir), updatedMs: gate.updatedMs,
     });
   }
   return byBatch;
@@ -484,12 +524,7 @@ function indexBatchGates(search, scannedDirs, parents = search.parents) {
 function resolveGateDir(entry, batchGates) {
   if (!entry.batchId) return entry.runDir;
   const local = resolveContainedFile(entry.runDir, join(entry.runDir, 'gate-state.json'));
-  if (local) {
-    const state = readCachedJson(local);
-    const placeholder = state?.snapshot_id === null && state.final_status === 'pending_score'
-      && Array.isArray(state.third_party_reviews) && state.third_party_reviews.length === 0;
-    if (!placeholder) return entry.runDir;
-  }
+  if (local && !readGateIndex(local)?.placeholder) return entry.runDir;
 
   const parentDir = dirname(entry.runDir);
   if (!batchGates) {
@@ -604,7 +639,11 @@ function reviewCounters(source, keys, nullable = false) {
 function gateSummary(manifest, detailed = false) {
   const path = manifest.files.get('gate-state.json');
   if (!path) return null;
-  const state = readCachedJson(path);
+  if (!detailed) return readGateIndex(path)?.summary || summarizeGate(null);
+  return summarizeGate(readCachedJson(path, gateDetailCache, 8), manifest);
+}
+
+function summarizeGate(state, manifest = null) {
   if (!state || state.schema_version !== 1 || !Array.isArray(state.third_party_reviews)
     || state.third_party_reviews.some((r) => !Array.isArray(r?.findings) || r.findings.some((f) => typeof f?.severity !== 'string'))) {
     return { final_status: 'inconclusive', review_in_progress: false, final_reason: '无法读取门禁账本', third_party_reviews: [] };
@@ -628,7 +667,7 @@ function gateSummary(manifest, detailed = false) {
     gate_locked: state.gate_locked,
     reviewer,
   };
-  if (!detailed) return summary;
+  if (!manifest) return summary;
   const excluded = state.volume_metrics?.excluded_from_scoring;
   if (excluded) {
     const { files, lines, additions, deletions, paths } = excluded;
@@ -677,8 +716,8 @@ function gateSummary(manifest, detailed = false) {
   };
 }
 
-function summarizeRunDir(runDir, seedMeta, appDataDir) {
-  const statuses = readStatusRecordsInDir(runDir);
+function summarizeRunDir(runDir, seedMeta, appDataDir, statusFiles, byRoot) {
+  const statuses = readStatusRecordsInDir(runDir, statusFiles);
   if (statuses.length === 0) return null;
 
   const first = statuses[0].data;
@@ -700,7 +739,7 @@ function summarizeRunDir(runDir, seedMeta, appDataDir) {
     if (!isConfirmedSessionStatus(d)) continue;
     const sid = d.session_id.toLowerCase();
     const prev = confirmedMap.get(sid);
-    const resolvedRollout = resolveRolloutBySessionId(sid, d.native_session) || prev?.nativeSession || null;
+    const resolvedRollout = resolveRolloutBySessionId(sid, d.native_session, byRoot) || prev?.nativeSession || null;
     confirmedMap.delete(sid);
     confirmedMap.set(sid, {
       sessionId: sid,
@@ -715,7 +754,7 @@ function summarizeRunDir(runDir, seedMeta, appDataDir) {
 
   let title = sidebarTitle || seedMeta?.title || '';
   if (!title) {
-    const firstFiles = resolveTurnFiles(runDir, statuses[0].file.turnId, first, true);
+    const firstFiles = resolveTurnFiles(runDir, statuses[0].file.turnId, first, true, byRoot);
     if (firstFiles.prompt) {
       const txt = readFullUtf8(firstFiles.prompt);
       if (txt) title = extractTitleFromPrompt(txt);
@@ -782,43 +821,77 @@ function pickDefinedField(key, ...objs) {
   };
 }
 
-export function discoverRuns(appDataDir, conversationId = '', workspacesInput = []) {
+// The synchronous discovery API and the sidecar share one scanner. The sidecar
+// yields between directories so an open detail / Raw request can keep running.
+export function* scanRuns(appDataDir, conversationId, workspacesInput, previous = null, selectedId = '') {
   const rawList = Array.isArray(workspacesInput) ? workspacesInput : (workspacesInput ? [workspacesInput] : []);
   const workspacePaths = rawList.map(uriToLocalPath).filter(Boolean);
-
-  const candidates = new Map();
-  const rolloutOnlySeeds = [];
-
-  const indexPath = join(appDataDir, 'codex-loop', 'runs.json');
-  const indexData = readCachedJson(indexPath);
-  if (Array.isArray(indexData)) {
-    for (const item of indexData) {
-      if (!item || !item.run_dir) continue;
-      if (statInfo(item.run_dir)?.isDir && listStatusFilesInDir(item.run_dir).length > 0) {
-        candidates.set(normPath(item.run_dir), { runDir: item.run_dir, seedMeta: item });
-      } else {
-        rolloutOnlySeeds.push(item);
+  const index = readCachedJson(join(appDataDir, 'codex-loop', 'runs.json'), indexCache, 4, (items) => {
+    const dirs = new Map();
+    if (Array.isArray(items)) {
+      for (const item of items) {
+        if (item?.run_dir) dirs.set(normPath(item.run_dir), item);
       }
     }
+    return dirs;
+  });
+  const entriesByDir = new Map();
+  const legacy = previous ? previous.legacy : new Map();
+  const scannedGateDirs = previous ? previous.scannedGateDirs : scanRunRoots(appDataDir, conversationId, (dir, seedMeta, entries) => {
+    const key = normPath(dir);
+    legacy.set(key, { runDir: dir, seedMeta });
+    entriesByDir.set(key, entries);
+  });
+  const sources = new Map();
+  if (index) {
+    for (const [key, seedMeta] of index) sources.set(key, { runDir: seedMeta.run_dir, seedMeta });
+  }
+  for (const [key, source] of legacy) {
+    if (!sources.has(key)) sources.set(key, source);
   }
 
-  const scannedGateDirs = scanRunRoots(appDataDir, conversationId, (dir, seedMeta) => {
-    const key = normPath(dir);
-    if (!candidates.has(key)) candidates.set(key, { runDir: dir, seedMeta });
-  });
-
   const runs = [];
+  const byRoot = new Map();
   const seenSessions = new Set();
-
-  for (const { runDir, seedMeta } of candidates.values()) {
-    const summary = summarizeRunDir(runDir, seedMeta, appDataDir);
-    if (!summary) continue;
+  const rolloutOnlySeeds = [];
+  const refreshed = new Set();
+  for (const [key, { runDir, seedMeta }] of sources) {
+    let summary = previous && previous.byDir.get(key);
+    // Index writes replace the whole file. Only re-read directories whose seed
+    // changed, the selected run and ongoing work (including queued reviews).
+    const indexedChange = previous && previous.index !== index &&
+      JSON.stringify(previous.index?.get(key)) !== JSON.stringify(index?.get(key));
+    if (previous && !summary && !indexedChange && seedMeta?.state !== 'running') continue;
+    if (!summary || indexedChange || summary.id === selectedId || summary.effectiveState === 'running'
+      || summary.gate?.final_status === 'pending_review' || summary.gate?.final_status === 'pending_score') {
+      yield;
+      const statusFiles = listStatusFilesInDir(runDir, entriesByDir.get(key));
+      if (!statusFiles.length && index?.has(key)) {
+        rolloutOnlySeeds.push(seedMeta);
+        continue;
+      }
+      summary = summarizeRunDir(runDir, seedMeta, appDataDir, statusFiles, byRoot);
+      if (!summary) continue;
+      refreshed.add(summary);
+    } else if (summary.rolloutOnly) {
+      // Native directory sessions take precedence over archive-only seeds.
+      rolloutOnlySeeds.push(seedMeta);
+      continue;
+    }
     for (const s of summary.confirmedSessions) seenSessions.add(s.sessionId);
     runs.push(summary);
   }
 
   // Keep archived runs whose RunDir was pruned, preserving ALL confirmed sessions in that directory.
   for (const seed of rolloutOnlySeeds) {
+    const cached = previous && previous.byDir.get(normPath(seed.run_dir));
+    if (cached?.rolloutOnly && cached.id !== selectedId && previous.index === index
+      && cached.confirmedSessions.every((s) => !seenSessions.has(s.sessionId))) {
+      for (const s of cached.confirmedSessions) seenSessions.add(s.sessionId);
+      runs.push(cached);
+      continue;
+    }
+    yield;
     const rawSessions = Array.isArray(seed.sessions) && seed.sessions.length > 0
       ? seed.sessions
       : (seed.session_id ? [{ session_id: seed.session_id, desktop_url: seed.desktop_url, native_session: seed.native_session }] : []);
@@ -828,7 +901,7 @@ export function discoverRuns(appDataDir, conversationId = '', workspacesInput = 
       if (!s || !UUID_RE.test(s.session_id || '')) continue;
       const sid = s.session_id.toLowerCase();
       if (seenSessions.has(sid)) continue;
-      const rolloutPath = resolveRolloutBySessionId(sid, s.native_session);
+      const rolloutPath = resolveRolloutBySessionId(sid, s.native_session, byRoot);
       if (!rolloutPath) continue;
       seenSessions.add(sid);
       confirmedSessions.push({
@@ -841,7 +914,7 @@ export function discoverRuns(appDataDir, conversationId = '', workspacesInput = 
 
     const latest = confirmedSessions[confirmedSessions.length - 1];
     const st = statInfo(latest.nativeSession);
-    runs.push({
+    const archived = {
       id: makeRunId(`rollout:${normPath(seed.run_dir || latest.nativeSession)}`),
       runDir: seed.run_dir,
       workDir: seed.work_dir || '',
@@ -865,17 +938,35 @@ export function discoverRuns(appDataDir, conversationId = '', workspacesInput = 
       startedAt: seed.started_at || (st ? new Date(st.mtimeMs).toISOString() : null),
       updatedAt: seed.updated_at || (st ? new Date(st.mtimeMs).toISOString() : null),
       rolloutOnly: true,
-    });
+    };
+    refreshed.add(archived);
+    runs.push(archived);
   }
 
   const parents = new Set(runs.filter((r) => r.batchId).map((r) => dirname(r.runDir)));
-  const search = { appDataDir, conversationId, parents,
-    runDirs: new Set([...candidates.keys(), ...rolloutOnlySeeds.map((s) => normPath(s.run_dir))]) };
-  const batchGates = parents.size ? indexBatchGates(search, scannedGateDirs) : null;
-  for (const r of runs) {
+  const search = { appDataDir, conversationId, parents, runDirs: new Set(sources.keys()) };
+  const batches = new Set([...refreshed].map((r) => r.batchId).filter(Boolean));
+  const changedParents = new Set([...refreshed].filter((r) => r.batchId).map((r) => dirname(r.runDir)));
+  const gateDirs = new Set(scannedGateDirs);
+  if (previous) {
+    for (const r of previous.result.runs) {
+      if (batches.has(r.batchId) && r.gateDir !== r.runDir) gateDirs.add(r.gateDir);
+    }
+  }
+  const batchGates = batches.size ? indexBatchGates(search, gateDirs, changedParents) : null;
+  const manifests = new Map();
+  for (let i = 0; i < runs.length; i++) {
+    let r = runs[i];
+    if (!refreshed.has(r)) {
+      if (!batches.has(r.batchId)) continue;
+      // A shared gate can change without any of its sibling statuses changing.
+      runs[i] = r = { ...r };
+    }
+    yield;
     if (r.batchId) r[BATCH_GATE_SEARCH] = search;
     r.gateDir = resolveGateDir(r, batchGates);
-    const gateFiles = gateManifest(r.gateDir);
+    if (!manifests.has(r.gateDir)) manifests.set(r.gateDir, gateManifest(r.gateDir));
+    const gateFiles = manifests.get(r.gateDir);
     r.gate = gateSummary(gateFiles);
     r.gateSignature = gateFiles.signature;
     if (gateFiles.updatedMs > (Date.parse(r.updatedAt) || 0)) r.updatedAt = new Date(gateFiles.updatedMs).toISOString();
@@ -895,11 +986,20 @@ export function discoverRuns(appDataDir, conversationId = '', workspacesInput = 
     return (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0);
   });
 
-  runRegistry.clear();
-  for (const r of runs) runRegistry.set(r.id, r);
-
   const defaultRunId = runs[0]?.id || null;
-  return { runs, defaultRunId, conversationId: conversationId || null, workspacePaths };
+  const result = { runs, defaultRunId, conversationId: conversationId || null, workspacePaths };
+  const byDir = new Map(runs.map((r) => [normPath(r.runDir), r]));
+  return { result, byDir, index, legacy, scannedGateDirs };
+}
+
+export function discoverRuns(appDataDir, conversationId = '', workspacesInput = []) {
+  const scanner = scanRuns(appDataDir, conversationId, workspacesInput);
+  let step = scanner.next();
+  while (!step.done) step = scanner.next();
+  const { result } = step.value;
+  runRegistry.clear();
+  for (const r of result.runs) runRegistry.set(r.id, r);
+  return result;
 }
 
 export function getRegisteredRun(runId) {
@@ -1170,14 +1270,7 @@ function rolloutSettingsPatch(payload, isContext) {
   return patch;
 }
 
-// Streaming rollout parser supporting arbitrarily large plain .jsonl and compressed .jsonl.zst files.
-async function parseRolloutJsonl(rolloutPath) {
-  const st = statInfo(rolloutPath);
-  if (!st?.isFile) return { ok: false, error: 'file-missing' };
-  const stamp = `${st.mtimeMs}:${st.size}`;
-  const cached = rolloutCache.get(rolloutPath);
-  if (cached && cached.stamp === stamp) return { ok: true, ...cached.parsed };
-
+function createRolloutParser() {
   const turns = [];
   const activeSettings = {};
   const turnByCodexId = new Map();
@@ -1209,151 +1302,221 @@ async function parseRolloutJsonl(rolloutPath) {
     return current || startTurn(ts, false, null);
   }
 
-  const fileStream = createReadStream(rolloutPath);
-  const compressed = isZstdFile(rolloutPath);
-  let inputStream = fileStream;
-  if (compressed) {
-    const decomp = zlib.createZstdDecompress();
-    fileStream.on('error', (err) => decomp.destroy(err));
-    inputStream = fileStream.pipe(decomp);
-  }
-  const rl = readline.createInterface({ input: inputStream, crlfDelay: Infinity });
+  function consume(line) {
+    let obj;
+    try {
+      obj = JSON.parse(line);
+    } catch {
+      return false;
+    }
 
-  try {
-    for await (const line of rl) {
-      if (!line.trim()) continue;
-      let obj;
-      try {
-        obj = JSON.parse(line);
-      } catch {
-        continue;
-      }
-
-      const p = obj.payload;
-      if (!p) continue;
-      const ts = obj.timestamp || null;
-      const isContext = obj.type === 'turn_context';
-      if (isContext || (obj.type === 'event_msg' && p.type === 'thread_settings_applied')) {
-        const patch = rolloutSettingsPatch(isContext ? p : p.thread_settings, isContext);
-        Object.assign(activeSettings, patch);
-        const openTurn = current && !current.completed && !current.aborted ? current : null;
-        const target = (isContext && turnByCodexId.get(p.turn_id)) || openTurn;
-        if (target) Object.assign(target.settings, patch);
-        continue;
-      }
-      if (obj.type === 'event_msg') {
-        if (p.type === 'task_started') {
-          startTurn(ts, true, p.turn_id || null);
-        } else if (p.type === 'task_complete') {
-          if (current) {
-            current.completed = true;
-            current.lastActivityAt = ts || current.lastActivityAt;
-            current.finishedAt = ts || current.lastActivityAt;
-          }
-        } else if (p.type === 'turn_aborted' || p.type === 'error') {
-          if (current) {
-            current.aborted = true;
-            current.lastActivityAt = ts || current.lastActivityAt;
-            current.finishedAt = ts || current.lastActivityAt;
-          }
-        }
-        continue;
-      }
-
-      if (obj.type !== 'response_item') continue;
-
-      if (p.type === 'message' && p.role === 'user') {
-        const text = extractMessageText(p.content);
-        if (!text.trim() || isInjectedUserEnvelope(text)) continue;
-        // Prefer task_started turn boundaries so in-turn steering/follow-up messages stay inside the same turn.
-        if (current && current.explicit && !current.completed && !current.aborted) {
+    const p = obj.payload;
+    if (!p) return true;
+    const ts = obj.timestamp || null;
+    const isContext = obj.type === 'turn_context';
+    if (isContext || (obj.type === 'event_msg' && p.type === 'thread_settings_applied')) {
+      const patch = rolloutSettingsPatch(isContext ? p : p.thread_settings, isContext);
+      Object.assign(activeSettings, patch);
+      const openTurn = current && !current.completed && !current.aborted ? current : null;
+      const target = (isContext && turnByCodexId.get(p.turn_id)) || openTurn;
+      if (target) Object.assign(target.settings, patch);
+      return true;
+    }
+    if (obj.type === 'event_msg') {
+      if (p.type === 'task_started') {
+        startTurn(ts, true, p.turn_id || null);
+      } else if (p.type === 'task_complete') {
+        if (current) {
+          current.completed = true;
           current.lastActivityAt = ts || current.lastActivityAt;
-          if (!current.promptText) {
-            current.promptText = text;
-            if (!current.startedAt) current.startedAt = ts;
-          } else {
-            current.items.push({ kind: 'user_message', id: p.id || null, status: 'completed', text });
-          }
-        } else {
-          const t = startTurn(ts, false, null);
-          t.promptText = text;
+          current.finishedAt = ts || current.lastActivityAt;
         }
-      } else if (p.type === 'reasoning') {
-        const summaryTexts = Array.isArray(p.summary)
-          ? p.summary.map((s) => s?.text).filter((t) => typeof t === 'string' && t.trim())
-          : [];
-        if (summaryTexts.length === 0) continue;
-        const text = summaryTexts.join('\n\n');
+      } else if (p.type === 'turn_aborted' || p.type === 'error') {
+        if (current) {
+          current.aborted = true;
+          current.lastActivityAt = ts || current.lastActivityAt;
+          current.finishedAt = ts || current.lastActivityAt;
+        }
+      }
+      return true;
+    }
+
+    if (obj.type !== 'response_item') return true;
+
+    if (p.type === 'message' && p.role === 'user') {
+      const text = extractMessageText(p.content);
+      if (!text.trim() || isInjectedUserEnvelope(text)) return true;
+      // Prefer task_started turn boundaries so in-turn steering/follow-up messages stay inside the same turn.
+      if (current && current.explicit && !current.completed && !current.aborted) {
+        current.lastActivityAt = ts || current.lastActivityAt;
+        if (!current.promptText) {
+          current.promptText = text;
+          if (!current.startedAt) current.startedAt = ts;
+        } else {
+          current.items.push({ kind: 'user_message', id: p.id || null, status: 'completed', text });
+        }
+      } else {
+        const t = startTurn(ts, false, null);
+        t.promptText = text;
+      }
+    } else if (p.type === 'reasoning') {
+      const summaryTexts = Array.isArray(p.summary)
+        ? p.summary.map((s) => s?.text).filter((t) => typeof t === 'string' && t.trim())
+        : [];
+      if (summaryTexts.length === 0) return true;
+      const text = summaryTexts.join('\n\n');
+      const t = ensureTurn(ts);
+      t.lastActivityAt = ts || t.lastActivityAt;
+      t.reasonings.push(text);
+      t.items.push({ kind: 'reasoning', id: p.id || null, status: 'completed', text });
+    } else if (p.type === 'custom_tool_call' || p.type === 'function_call') {
+      const t = ensureTurn(ts);
+      t.lastActivityAt = ts || t.lastActivityAt;
+      const rawArgs = p.input ?? p.arguments ?? '';
+      const argsText = typeof rawArgs === 'string' ? rawArgs : JSON.stringify(rawArgs, null, 2);
+      const item = {
+        kind: 'tool_call',
+        id: p.call_id || p.id || null,
+        status: p.status || 'completed',
+        name: p.name || 'tool',
+        argumentsText: clampText(argsText, 64_000).text,
+        outputText: '',
+        outputTruncated: false,
+      };
+      if (item.id) toolIndex.set(item.id, { turn: t, idx: t.items.length });
+      t.items.push(item);
+    } else if (p.type === 'custom_tool_call_output' || p.type === 'function_call_output') {
+      const rawOut = p.output ?? '';
+      const outStr = typeof rawOut === 'string' ? rawOut : JSON.stringify(rawOut, null, 2);
+      const clamped = clampText(outStr);
+      const ref = p.call_id ? toolIndex.get(p.call_id) : null;
+      if (ref) {
+        ref.turn.lastActivityAt = ts || ref.turn.lastActivityAt;
+        ref.turn.items[ref.idx] = {
+          ...ref.turn.items[ref.idx], outputText: clamped.text, outputTruncated: clamped.truncated,
+        };
+      } else {
         const t = ensureTurn(ts);
         t.lastActivityAt = ts || t.lastActivityAt;
-        t.reasonings.push(text);
-        t.items.push({ kind: 'reasoning', id: p.id || null, status: 'completed', text });
-      } else if (p.type === 'custom_tool_call' || p.type === 'function_call') {
-        const t = ensureTurn(ts);
-        t.lastActivityAt = ts || t.lastActivityAt;
-        const rawArgs = p.input ?? p.arguments ?? '';
-        const argsText = typeof rawArgs === 'string' ? rawArgs : JSON.stringify(rawArgs, null, 2);
-        const item = {
+        t.items.push({
           kind: 'tool_call',
           id: p.call_id || p.id || null,
-          status: p.status || 'completed',
-          name: p.name || 'tool',
-          argumentsText: clampText(argsText, 64_000).text,
-          outputText: '',
-          outputTruncated: false,
-        };
-        if (item.id) toolIndex.set(item.id, { turn: t, idx: t.items.length });
-        t.items.push(item);
-      } else if (p.type === 'custom_tool_call_output' || p.type === 'function_call_output') {
-        const rawOut = p.output ?? '';
-        const outStr = typeof rawOut === 'string' ? rawOut : JSON.stringify(rawOut, null, 2);
-        const clamped = clampText(outStr);
-        const ref = p.call_id ? toolIndex.get(p.call_id) : null;
-        if (ref) {
-          ref.turn.lastActivityAt = ts || ref.turn.lastActivityAt;
-          ref.turn.items[ref.idx].outputText = clamped.text;
-          ref.turn.items[ref.idx].outputTruncated = clamped.truncated;
-        } else {
-          const t = ensureTurn(ts);
-          t.lastActivityAt = ts || t.lastActivityAt;
-          t.items.push({
-            kind: 'tool_call',
-            id: p.call_id || p.id || null,
-            status: 'completed',
-            name: p.name || 'tool_output',
-            argumentsText: '',
-            outputText: clamped.text,
-            outputTruncated: clamped.truncated,
-          });
-        }
-      } else if (p.type === 'message' && p.role === 'assistant') {
-        const text = extractMessageText(p.content);
-        if (!text.trim()) continue;
-        const t = ensureTurn(ts);
-        t.lastActivityAt = ts || t.lastActivityAt;
-        t.assistantText = text;
-        t.items.push({
-          kind: 'agent_message',
-          id: p.id || null,
-          status: p.status || 'completed',
-          text,
-          isHandoffEcho: false,
+          status: 'completed',
+          name: p.name || 'tool_output',
+          argumentsText: '',
+          outputText: clamped.text,
+          outputTruncated: clamped.truncated,
         });
       }
+    } else if (p.type === 'message' && p.role === 'assistant') {
+      const text = extractMessageText(p.content);
+      if (!text.trim()) return true;
+      const t = ensureTurn(ts);
+      t.lastActivityAt = ts || t.lastActivityAt;
+      t.assistantText = text;
+      t.items.push({
+        kind: 'agent_message',
+        id: p.id || null,
+        status: p.status || 'completed',
+        text,
+        isHandoffEcho: false,
+      });
     }
-  } catch (err) {
-    return { ok: false, error: err?.message || 'stream-read-failed' };
-  } finally {
-    rl.close();
-    fileStream.destroy();
+    return true;
   }
 
-  const nonEmptyTurns = turns.filter((t) => t.promptText || t.items.length > 0 || t.completed || t.aborted);
-  // Keep the sparse snapshot for status merging: an explicit null clears a field, an absent key may be filled.
-  for (const turn of nonEmptyTurns) turn.effective = settingsOrNull(turn.settings);
-  const parsed = { turns: nonEmptyTurns, mtimeMs: st.mtimeMs };
-  setBounded(rolloutCache, rolloutPath, { stamp, parsed }, 32);
-  return { ok: true, ...parsed };
+  // Keep both the decoder and the unfinished line, as a poll can split a UTF-8
+  // character. A valid last record without a newline is visible immediately.
+  const decoder = new StringDecoder('utf8');
+  let pending = '';
+
+  function push(bytes) {
+    const rows = (pending + decoder.write(bytes)).split(/\r\n?|\n/);
+    pending = rows.pop();
+    for (const row of rows) {
+      if (row.trim()) consume(row);
+    }
+  }
+
+  function snapshot() {
+    if (pending.trim() && consume(pending)) pending = '';
+    // Preserve the previous response if a later tool result completes an item or
+    // a turn_context updates a turn from an earlier chunk.
+    return turns.filter((t) => t.promptText || t.items.length > 0 || t.completed || t.aborted).map((t) => {
+      const settings = { ...t.settings };
+      return { ...t, settings, effective: settingsOrNull(settings), items: t.items.slice(), reasonings: t.reasonings.slice() };
+    });
+  }
+  return { push, snapshot };
+}
+
+const ROLLOUT_OVERLAP = 128;
+
+async function readRolloutUpdate(path, st, stamp, previous) {
+  // Replacement, truncation and same-size rewrites start a fresh parser.
+  let append = previous && previous.parser && previous.identity === st.identity && st.size > previous.size;
+  const compressed = !append && isZstdFile(path);
+  const start = append ? previous.size - previous.tail.length : 0;
+  const parser = append ? previous.parser : createRolloutParser();
+  let tail = Buffer.alloc(0);
+  const stream = createReadStream(path, st.size ? { start, end: st.size - 1 } : {});
+  let input = stream;
+  if (compressed) {
+    const decomp = zlib.createZstdDecompress();
+    stream.on('error', (err) => decomp.destroy(err));
+    input = stream.pipe(decomp);
+  }
+  try {
+    for await (const bytes of input) {
+      // A truncate + rewrite between polls may grow past the old cursor and
+      // keep the same file id. Check the boundary before touching parser state.
+      if (append) {
+        if (!bytes.subarray(0, previous.tail.length).equals(previous.tail)) {
+          return readRolloutUpdate(path, st, stamp, null);
+        }
+        parser.push(bytes.subarray(previous.tail.length));
+        append = false;
+      } else {
+        parser.push(bytes);
+      }
+      if (!compressed) {
+        tail = bytes.length >= ROLLOUT_OVERLAP
+          ? Buffer.from(bytes.subarray(-ROLLOUT_OVERLAP))
+          : Buffer.concat([tail, bytes]).subarray(-ROLLOUT_OVERLAP);
+      }
+    }
+    if (stream.bytesRead !== st.size - start) return { ok: false, error: 'rollout-changed-during-read' };
+    const parsed = { ok: true, turns: parser.snapshot(), mtimeMs: st.mtimeMs, stamp };
+    setBounded(rolloutCache, path, {
+      stamp, identity: st.identity, size: st.size, parsed, tail, parser: compressed ? null : parser,
+    }, 32);
+    return parsed;
+  } catch (err) {
+    return { ok: false, error: err.message };
+  } finally {
+    stream.destroy();
+  }
+}
+
+async function parseRolloutJsonl(path) {
+  // Concurrent panes may share a session. Never append the same range twice.
+  if (rolloutReads.has(path)) return rolloutReads.get(path);
+  const st = statInfo(path);
+  if (!st?.isFile) return { ok: false, error: 'file-missing' };
+  const stamp = [st.identity, st.mtimeMs, st.size].join(':');
+  const cached = rolloutCache.get(path);
+  if (cached && cached.stamp === stamp) return cached.parsed;
+
+  // Discard partial state on stream errors. Only a successful read publishes
+  // the next cursor, so the next poll recovers without a stale ETag.
+  rolloutCache.delete(path);
+  const read = readRolloutUpdate(path, st, stamp, cached);
+  rolloutReads.set(path, read);
+  try {
+    return await read;
+  } finally {
+    rolloutReads.delete(path);
+  }
 }
 
 function normPromptForMatch(text) {
@@ -1450,9 +1613,11 @@ function buildManifestAndEtag(turnManifests, extraParts = []) {
   return createHash('sha1').update(parts.join('|')).digest('hex').slice(0, 16);
 }
 
-export async function readRunDetail(entry, clientEtag = '') {
+export async function readRunDetail(entry, clientEtag = '', listedGateDir = '') {
   if (!entry) return { error: 'not-found' };
-  const gateDir = resolveGateDir(entry);
+  // The polling catalog resolves shared gates independently. Reading their
+  // current manifests here avoids repeating the historical search every tick.
+  const gateDir = listedGateDir || resolveGateDir(entry);
   const gateFiles = gateManifest(gateDir);
 
   if (entry.rolloutOnly) {
@@ -1467,10 +1632,10 @@ export async function readRunDetail(entry, clientEtag = '') {
 
     const turns = [];
     const etagParts = [gateFiles.signature];
-    for (const { s, rp, st } of resolved) {
+    for (const { s, rp } of resolved) {
       const rollout = await parseRolloutJsonl(rp);
       if (!rollout.ok) return { error: 'read-failed', message: rollout.error };
-      etagParts.push(`${s.sessionId}:${st.mtimeMs}:${st.size}`);
+      etagParts.push(`${s.sessionId}:${rollout.stamp}`);
       for (let i = 0; i < rollout.turns.length; i++) {
         const rt = rollout.turns[i];
         const isLast = i === rollout.turns.length - 1;
@@ -1555,6 +1720,7 @@ export async function readRunDetail(entry, clientEtag = '') {
       const parsed = await parseRolloutJsonl(m.files.rollout);
       if (parsed.ok) {
         rolloutsBySession.set(sid, { path: m.files.rollout, parsed, desktopUrl: m.data.desktop_url || `codex://threads/${sid}` });
+        rolloutStateParts.push(`rollout:${sid}:${parsed.stamp}`);
         for (let i = 0; i < parsed.turns.length; i++) {
           const stInfo = classifyRolloutTurnState(parsed.turns[i], i === parsed.turns.length - 1, parsed.mtimeMs);
           rolloutStateParts.push(`rs:${sid}:${i}:${stInfo.effectiveState}`);

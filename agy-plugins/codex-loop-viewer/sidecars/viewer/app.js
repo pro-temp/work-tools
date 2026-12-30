@@ -1,6 +1,8 @@
 (() => {
   const FAST_POLL_MS = 1500;
-  const IDLE_POLL_MS = 3500;
+  const LIST_POLL_MS = 3000;
+  const IDLE_POLL_MS = 5000;
+  const MAX_IDLE_POLL_MS = 15000;
   const RAW_PAGE_BYTES = 512 * 1024;
   const ERROR_PREVIEW_CHARS = 100;
   const ANSI_CSI_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
@@ -29,7 +31,9 @@
 
   let workspaces = [];
   let runsList = [];
-  let lastSelectSig = '';
+  let lastSelectLabel = '';
+  let listOpen = false;
+  let listEtag = '';
   let selectedRunId = '';
   let userPickedRun = false;
   let currentDetail = null;
@@ -38,12 +42,16 @@
   let renderedHeaderSig = '';
   const renderedTurnSigs = new Map(); // turnId -> signature string
 
-  let pollTimer = null;
+  let listTimer = null;
+  let detailTimer = null;
+  let listGen = 0;
+  let detailGen = 0;
+  let paneVisible = true;
+  let loadingDetail = false;
+  let listWarning = '';
+  let detailWarning = '';
   let reviewClock = null;
   let toastTimer = null;
-  let inFlight = false;
-  let pendingPoll = false;
-  let pollGen = 0;
 
   // Raw dialog state with generation counter to discard late responses
   let rawGen = 0;
@@ -203,26 +211,40 @@
     return open ? ' open' : '';
   }
 
+  function choiceLabel(r, inMenu = false) {
+    const prefix = inMenu && r.effectiveState === 'running' ? '● ' : '';
+    const subTag = r.subtaskId ? `[${r.subtaskId}] ` : '';
+    const t = fmtDateTime(r.updatedAt);
+    const label = `${prefix}${subTag}${r.title} (${r.taskKind}${t ? ` · ${t}` : ''})`;
+    return `<span class="choice-title">${esc(label)}</span>${gatePill(r.gate)}`;
+  }
+
   function renderSelect() {
-    const runningRuns = runsList.filter((r) => r.effectiveState === 'running');
-    if (runningRuns.length > 1) {
-      elActiveCount.textContent = `${runningRuns.length} 并发`;
-      elActiveCount.hidden = false;
-    } else {
-      elActiveCount.hidden = true;
-    }
+    const count = runsList.filter((r) => r.effectiveState === 'running').length;
+    if (count > 1 && elActiveCount.textContent !== `${count} 并发`) elActiveCount.textContent = `${count} 并发`;
+    if (elActiveCount.hidden !== (count < 2)) elActiveCount.hidden = count < 2;
 
-    const sig = `${selectedRunId}|${runsList.map((r) => `${r.id}:${r.scope}:${r.effectiveState}:${r.subtaskId || ''}:${r.title}:${r.taskKind}:${r.updatedAt}:${r.gateSignature}`).join(';')}`;
-    if (sig === lastSelectSig) return;
-    lastSelectSig = sig;
-
-    if (!runsList.length) {
+    const selected = runsList.find((r) => r.id === selectedRunId);
+    if (!selected) {
+      lastSelectLabel = '';
+      elSelect.title = '';
       elSelect.textContent = '暂无 codex-loop 派单记录';
       elRunList.replaceChildren();
       elSelect.disabled = true;
       return;
     }
-    elSelect.disabled = false;
+
+    const label = choiceLabel(selected);
+    if (lastSelectLabel !== label) {
+      lastSelectLabel = label;
+      elSelect.disabled = false;
+      elSelect.innerHTML = label;
+      elSelect.title = selected.title;
+    }
+    if (listOpen) renderChoices();
+  }
+
+  function renderChoices() {
     const groups = [
       { key: 'conversation', label: '当前对话' },
       { key: 'workspace', label: '当前工作区' },
@@ -234,20 +256,16 @@
       if (!items.length) continue;
       html += `<fieldset><legend>${esc(g.label)}</legend>`;
       for (const r of items) {
-        const prefix = r.effectiveState === 'running' ? '● ' : '';
-        const subTag = r.subtaskId ? `[${r.subtaskId}] ` : '';
-        const t = fmtDateTime(r.updatedAt);
-        const label = `${prefix}${subTag}${r.title} (${r.taskKind}${t ? ` · ${t}` : ''})`;
-        const content = `<span class="choice-title">${esc(label)}</span>${gatePill(r.gate)}`;
-        const selected = r.id === selectedRunId;
-        html += `<button type="button" data-run="${esc(r.id)}" aria-current="${selected}">${content}</button>`;
-        if (selected) elSelect.innerHTML = content;
+        html += `<button type="button" data-run="${esc(r.id)}" aria-current="${r.id === selectedRunId}">${choiceLabel(r, true)}</button>`;
       }
       html += '</fieldset>';
     }
+
     const focusedId = elRunList.contains(document.activeElement) && document.activeElement.dataset.run;
+    const top = elRunList.scrollTop;
     elRunList.innerHTML = html;
-    if (focusedId) elRunList.querySelector(`[data-run="${CSS.escape(focusedId)}"]`)?.focus();
+    if (focusedId) elRunList.querySelector(`[data-run="${CSS.escape(focusedId)}"]`)?.focus({ preventScroll: true });
+    elRunList.scrollTop = top;
   }
 
   function updateTopBar(run) {
@@ -811,7 +829,7 @@
   function syncReviewClock() {
     clearInterval(reviewClock);
     reviewClock = null;
-    if (document.hidden) return;
+    if (!canPoll()) return;
     const nodes = elApp.querySelectorAll('[data-elapsed-from]');
     if (!nodes.length) return;
     const tick = () => {
@@ -1219,75 +1237,41 @@
     fetchRawPage(false);
   }
 
-  function requestPoll(invalidate = false) {
-    if (invalidate) {
-      pollGen++;
-      currentEtag = '';
-    }
-    if (inFlight) {
-      pendingPoll = true;
-      return;
-    }
-    poll();
+  function isActive(run) {
+    return run && (run.effectiveState === 'running' || run.gate?.review_in_progress);
   }
 
-  async function poll() {
-    if (document.hidden) return;
-    if (inFlight) {
-      pendingPoll = true;
-      return;
-    }
-    inFlight = true;
-    pendingPoll = false;
-    const myGen = pollGen;
-    const wsSnapshot = [...workspaces];
+  function canPoll() {
+    return paneVisible && !document.hidden;
+  }
 
+  function showWarning() {
+    elLiveDot.className = 'live-dot warn';
+    elLiveDot.title = listWarning || detailWarning;
+  }
+
+  function cancelDetail() {
+    clearTimeout(detailTimer);
+    detailTimer = null;
+    detailGen++;
+    loadingDetail = false;
+  }
+
+  function requestDetail(reset = false) {
+    cancelDetail();
+    if (reset) currentEtag = '';
+    if (canPoll() && selectedRunId) pollDetail(detailGen, selectedRunId, IDLE_POLL_MS);
+  }
+
+  async function pollDetail(gen, id, idleMs) {
+    if (gen !== detailGen || !canPoll()) return;
+    loadingDetail = true;
+    let delay = IDLE_POLL_MS;
     try {
-      const runsPayload = await apiPost('/api/runs', { conversationId, workspaces: wsSnapshot });
-      if (myGen !== pollGen) return;
-
-      if (runsPayload.error) {
-        elLiveDot.className = 'live-dot warn';
-        elLiveDot.title = `刷新列表失败：${runsPayload.message || runsPayload.error}`;
-        return;
-      }
-
-      runsList = Array.isArray(runsPayload.runs) ? runsPayload.runs : [];
-
-      if (!runsList.length) {
-        selectedRunId = '';
-        userPickedRun = false;
-        renderSelect();
-        updateTopBar(null);
-        renderEmptyOrError('<p class="empty">当前还没有检测到 <code>codex-loop</code> 派单记录。<br>在对话中通过 <code>/codex-loop</code> 派单后，这里会自动实时展示双向交互原文。</p>');
-        return;
-      }
-
-      const currentSelected = runsList.find((r) => r.id === selectedRunId);
-      if (!selectedRunId || !currentSelected) {
-        selectedRunId = runsPayload.defaultRunId || runsList[0].id;
-        currentEtag = '';
-        userPickedRun = false;
-      } else if (!userPickedRun && currentSelected.effectiveState !== 'running' && !currentSelected.gate?.review_in_progress && runsPayload.defaultRunId && runsPayload.defaultRunId !== selectedRunId) {
-        const newestInConv = runsList.find((r) => r.id === runsPayload.defaultRunId && r.scope === 'conversation');
-        if (newestInConv) {
-          selectedRunId = newestInConv.id;
-          currentEtag = '';
-        }
-      }
-
-      renderSelect();
-
-      const targetRunId = selectedRunId;
-      const sentEtag = currentEtag;
-      const detail = await apiPost('/api/run', {
-        id: targetRunId,
-        etag: sentEtag,
-        conversationId,
-        workspaces: wsSnapshot,
-      });
-      if (myGen !== pollGen || targetRunId !== selectedRunId) return;
-
+      const detail = await apiPost('/api/run', { id, etag: currentEtag, conversationId, workspaces });
+      if (gen !== detailGen) return;
+      const recovering = detailWarning;
+      detailWarning = '';
       if (detail.error) {
         updateTopBar(null);
         renderEmptyOrError(`<p class="empty">读取派单详情失败：${esc(detail.message || detail.error)}</p>`);
@@ -1297,26 +1281,97 @@
         currentEtag = detail.etag || '';
         currentDetail = detail;
         renderDetail(detail);
-      } else if (currentDetail?.run) {
-        // Restore live dot after a transient network/list error clears on an unchanged poll.
+      } else if (recovering && currentDetail) {
         updateTopBar(currentDetail.run);
       }
+      if (listWarning) showWarning();
+      if (isActive(currentDetail?.run)) delay = FAST_POLL_MS;
+      else if (detail.unchanged) delay = Math.min(idleMs, MAX_IDLE_POLL_MS);
     } catch {
-      if (myGen !== pollGen) return;
-      elLiveDot.className = 'live-dot warn';
-      elLiveDot.title = '与 sidecar 连接中断，正在重试';
+      if (gen !== detailGen) return;
+      detailWarning = '与 sidecar 连接中断，正在重试';
+      showWarning();
     } finally {
-      inFlight = false;
-      clearTimeout(pollTimer);
-      if (pendingPoll) {
-        pendingPoll = false;
-        pollTimer = setTimeout(poll, 0);
-      } else {
-        const isRunning = currentDetail?.run?.effectiveState === 'running' || currentDetail?.run.gate?.review_in_progress
-          || runsList.some((r) => r.effectiveState === 'running' || r.gate?.review_in_progress);
-        pollTimer = setTimeout(poll, isRunning ? FAST_POLL_MS : IDLE_POLL_MS);
+      if (gen === detailGen) {
+        loadingDetail = false;
+        const nextIdle = delay === FAST_POLL_MS ? IDLE_POLL_MS : Math.min(delay + IDLE_POLL_MS, MAX_IDLE_POLL_MS);
+        detailTimer = setTimeout(() => pollDetail(gen, id, nextIdle), delay);
       }
     }
+  }
+
+  function applyList(payload) {
+    runsList = payload.runs;
+    listEtag = payload.etag || '';
+    if (!runsList.length) {
+      selectedRunId = '';
+      userPickedRun = false;
+      cancelDetail();
+      renderSelect();
+      updateTopBar(null);
+      renderEmptyOrError('<p class="empty">当前还没有检测到 <code>codex-loop</code> 派单记录。<br>在对话中通过 <code>/codex-loop</code> 派单后，这里会自动实时展示双向交互原文。</p>');
+      return;
+    }
+
+    const selected = runsList.find((r) => r.id === selectedRunId);
+    if (!selected) {
+      selectedRunId = payload.defaultRunId || runsList[0].id;
+      userPickedRun = false;
+    } else if (!userPickedRun && !isActive(selected) && payload.defaultRunId !== selectedRunId) {
+      const newest = runsList.find((r) => r.id === payload.defaultRunId && r.scope === 'conversation');
+      if (newest) selectedRunId = newest.id;
+    }
+    renderSelect();
+  }
+
+  async function pollList(gen, force = false, syncDetail = false) {
+    if (gen !== listGen || !canPoll()) return;
+    try {
+      const payload = await apiPost('/api/runs', { conversationId, workspaces, etag: listEtag, selectedRunId, force });
+      if (gen !== listGen) return;
+      if (payload.error) {
+        listWarning = `刷新列表失败：${payload.message || payload.error}`;
+        showWarning();
+        return;
+      }
+      const recovering = listWarning;
+      listWarning = '';
+      const previous = runsList.find((r) => r.id === selectedRunId);
+      if (!payload.unchanged) applyList(payload);
+      if (!selectedRunId) {
+        if (recovering) updateTopBar(null);
+        return;
+      }
+      const selected = runsList.find((r) => r.id === selectedRunId);
+      if (recovering && !detailWarning && currentDetail?.run.id === selectedRunId) updateTopBar(currentDetail.run);
+
+      if (!previous || previous.id !== selectedRunId) {
+        requestDetail(true);
+      } else if (syncDetail || (!loadingDetail && detailTimer === null)) {
+        requestDetail(force);
+      } else if (!loadingDetail && !isActive(currentDetail?.run) && !payload.unchanged) {
+        // A resumed task or a review starting while idle must not wait for the backoff.
+        if (previous.updatedAt !== selected.updatedAt || previous.effectiveState !== selected.effectiveState
+          || previous.gate?.final_status !== selected.gate?.final_status || isActive(selected)) requestDetail();
+      }
+    } catch {
+      if (gen !== listGen) return;
+      listWarning = '与 sidecar 连接中断，正在重试';
+      showWarning();
+    } finally {
+      if (gen === listGen) listTimer = setTimeout(() => pollList(gen), LIST_POLL_MS);
+    }
+  }
+
+  function syncPanel(force = false) {
+    clearTimeout(listTimer);
+    listGen++;
+    cancelDetail();
+    if (force) {
+      listEtag = '';
+      currentEtag = '';
+    }
+    if (canPoll()) pollList(listGen, force, true);
   }
 
   // Event bindings
@@ -1337,8 +1392,17 @@
     elBtnCopyLink.disabled = true;
     elLiveDot.className = 'live-dot';
     elLiveDot.title = '切换中…';
-    requestPoll(true);
+    requestDetail(true);
   }
+
+  elRunList.addEventListener('beforetoggle', (event) => {
+    listOpen = event.newState === 'open';
+    if (listOpen) {
+      renderChoices();
+      clearTimeout(listTimer);
+      pollList(++listGen);
+    }
+  });
 
   elActiveCount.addEventListener('click', () => {
     const running = runsList.filter((r) => r.effectiveState === 'running');
@@ -1401,7 +1465,7 @@
   });
 
   document.getElementById('menu-refresh').addEventListener('click', () => {
-    requestPoll(true);
+    syncPanel(true);
     elMenu.hidePopover?.();
   });
 
@@ -1450,26 +1514,50 @@
     if (event.target === elRawDialog) elRawDialog.close();
   });
 
-  document.addEventListener('visibilitychange', () => {
+  function syncVisibility() {
     syncReviewClock();
-    if (!document.hidden) requestPoll(false);
-  });
+    syncPanel();
+  }
 
-  async function start() {
-    if (window.sidecar?.getWorkspaceUris) {
-      try {
-        const uris = await window.sidecar.getWorkspaceUris();
-        workspaces = Array.isArray(uris) ? uris.filter(Boolean) : [];
-        window.sidecar.onWorkspaceChange?.((next) => {
-          const arr = Array.isArray(next) ? next.filter(Boolean) : [];
-          if (JSON.stringify(arr) !== JSON.stringify(workspaces)) {
-            workspaces = arr;
-            requestPoll(true);
-          }
-        });
-      } catch {}
+  function start() {
+    document.addEventListener('visibilitychange', syncVisibility);
+
+    // The SDK replays an existing workspace on subscription. A missing or
+    // delayed first host message must not block discovery by conversation ID.
+    const applyWorkspaces = (uris) => {
+      const next = uris.filter(Boolean);
+      if (JSON.stringify(next) === JSON.stringify(workspaces)) return;
+      workspaces = next;
+      if (listGen) syncPanel(true);
+    };
+    if (window.sidecar?.onWorkspaceChange) {
+      window.sidecar.onWorkspaceChange(applyWorkspaces);
+    } else if (window.sidecar?.getWorkspaceUris) {
+      window.sidecar.getWorkspaceUris().then(applyWorkspaces, (err) => {
+        console.warn('无法读取工作区，按当前对话加载派单', err);
+      });
     }
-    requestPoll(false);
+
+    if (window.top === window.self) {
+      syncPanel();
+      return;
+    }
+    // Start without waiting for the first intersection. The host may draw
+    // overlays over a visible pane, so occlusion is not a reliable hidden flag.
+    queueMicrotask(() => syncPanel());
+    let intersects = true;
+    const updatePane = () => {
+      const visible = intersects && window.innerWidth > 0 && window.innerHeight > 0;
+      if (visible === paneVisible) return;
+      paneVisible = visible;
+      syncVisibility();
+    };
+    window.addEventListener('resize', updatePane);
+    const observer = new IntersectionObserver((entries) => {
+      intersects = entries.at(-1).isIntersecting;
+      updatePane();
+    });
+    observer.observe(document.documentElement);
   }
 
   start();

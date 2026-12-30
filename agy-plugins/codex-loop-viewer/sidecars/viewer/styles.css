@@ -1,8 +1,11 @@
 :root {
-  --bg: var(--background, #14161a);
+  /* Match the SDK's inline body tokens until the host sends its theme. */
+  --background: #14161a;
+  --foreground: #e5e7eb;
+  --bg: var(--background);
   --surface: var(--card, color-mix(in srgb, var(--foreground, #e5e7eb) 4%, transparent));
   --surface-2: color-mix(in srgb, var(--foreground, #e5e7eb) 7%, transparent);
-  --fg: var(--foreground, #e5e7eb);
+  --fg: var(--foreground);
   --dim: var(--muted-foreground, #9aa0a6);
   --line: var(--border, rgba(148, 163, 184, 0.22));
   --agy: #60a5fa;
@@ -44,8 +47,7 @@ html, body {
   justify-content: space-between;
   gap: 8px;
   padding: 8px 12px;
-  background: color-mix(in srgb, var(--bg) 92%, transparent);
-  backdrop-filter: blur(8px);
+  background: var(--bg);
   border-bottom: 1px solid var(--line);
 }
 
@@ -74,7 +76,6 @@ html, body {
 .live-dot.running {
   background: var(--codex);
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--codex) 25%, transparent);
-  animation: pulse 1.6s ease-in-out infinite;
 }
 .live-dot.finished { background: var(--codex); }
 .live-dot.failed { background: var(--danger); }
@@ -97,12 +98,8 @@ html, body {
   background: color-mix(in srgb, var(--codex) 20%, transparent);
 }
 
-@keyframes pulse {
-  0%, 100% { opacity: 1; }
-  50% { opacity: 0.45; }
-}
-
 .run-select {
+  container-type: inline-size;
   display: flex;
   align-items: center;
   gap: 5px;
@@ -123,6 +120,9 @@ html, body {
 .run-select:focus-visible { border-color: var(--agy); }
 .choice-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left; }
 .run-select::after { content: '▾'; color: var(--dim); }
+@container (max-width: 145px) {
+  .run-select .gate-pill { display: none; }
+}
 .menu-popover.run-list { left: 8px; right: auto; width: min(30rem, calc(100vw - 16px)); max-height: 72vh; overflow: auto; }
 .run-list fieldset { margin: 2px; padding: 2px; border: 0; min-width: 0; }
 .run-list legend { color: var(--dim); font-size: 11px; }
@@ -166,6 +166,12 @@ html, body {
   background: color-mix(in srgb, var(--agy) 18%, transparent);
 }
 .btn.icon-btn { padding: 0 8px; font-weight: 700; }
+@media (max-width: 380px) {
+  .top-bar { padding-inline: 8px; }
+  .top-bar, .top-left { gap: 6px; }
+  .top-actions .btn, .run-select { padding-inline: 5px; }
+  .top-actions { gap: 3px; }
+}
 .btn.xs {
   height: 22px;
   padding: 0 7px;

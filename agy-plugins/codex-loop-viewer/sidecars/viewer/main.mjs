@@ -3,15 +3,8 @@ import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Response, SidecarApp } from 'sidecar_sdk';
-import {
-  UUID_RE,
-  discoverRuns,
-  findAppDataDir,
-  findConfirmedSessionInRegistry,
-  getRegisteredRun,
-  readRawFile,
-  readRunDetail,
-} from './parser.mjs';
+import { RunCatalog } from './catalog.mjs';
+import { UUID_RE, findAppDataDir, readRawFile, readRunDetail } from './parser.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const APP_DATA_DIR = findAppDataDir();
@@ -32,6 +25,19 @@ function extractWorkspaces(data) {
   return [];
 }
 
+const catalogs = new Map();
+
+function catalogFor(data) {
+  const conversationId = data.conversationId || '';
+  const workspaces = extractWorkspaces(data);
+  const key = JSON.stringify([conversationId, workspaces]);
+  if (!catalogs.has(key)) {
+    if (catalogs.size >= 4) catalogs.delete(catalogs.keys().next().value);
+    catalogs.set(key, new RunCatalog(APP_DATA_DIR, conversationId, workspaces));
+  }
+  return catalogs.get(key);
+}
+
 function requireTokenConfigured(handler) {
   return async (data) => {
     // sidecar_sdk skips token checks when ANTIGRAVITY_SIDECAR_UI_TOKEN is unset; refuse sensitive routes in that case.
@@ -46,9 +52,9 @@ function requireTokenConfigured(handler) {
 }
 
 // All data/action APIs use POST so sidecar_sdk enforces x-sidecar-token authentication.
-app.api('/api/runs', requireTokenConfigured((data) => {
+app.api('/api/runs', requireTokenConfigured(async (data) => {
   try {
-    return discoverRuns(APP_DATA_DIR, data.conversationId || '', extractWorkspaces(data));
+    return await catalogFor(data).list(data);
   } catch (err) {
     return { error: 'discover-failed', message: err.message, runs: [] };
   }
@@ -56,12 +62,8 @@ app.api('/api/runs', requireTokenConfigured((data) => {
 
 app.api('/api/run', requireTokenConfigured(async (data) => {
   try {
-    let entry = getRegisteredRun(data.id || '');
-    if (!entry) {
-      discoverRuns(APP_DATA_DIR, data.conversationId || '', extractWorkspaces(data));
-      entry = getRegisteredRun(data.id || '');
-    }
-    return await readRunDetail(entry, data.etag || '');
+    const entry = await catalogFor(data).getRun(data.id || '');
+    return await readRunDetail(entry, data.etag || '', entry && entry.gateDir);
   } catch (err) {
     return { error: 'read-failed', message: err.message };
   }
@@ -69,11 +71,7 @@ app.api('/api/run', requireTokenConfigured(async (data) => {
 
 app.api('/api/raw', requireTokenConfigured(async (data) => {
   try {
-    let entry = getRegisteredRun(data.runId || '');
-    if (!entry) {
-      discoverRuns(APP_DATA_DIR, data.conversationId || '', extractWorkspaces(data));
-      entry = getRegisteredRun(data.runId || '');
-    }
+    const entry = await catalogFor(data).getRun(data.runId || '');
     return await readRawFile(entry, data.turnId || '', data.kind || '', Number(data.offset) || 0, Number(data.limit) || undefined);
   } catch (err) {
     return { error: 'raw-failed', message: err.message };
@@ -99,12 +97,7 @@ app.api('/api/open-codex', requireTokenConfigured(async (data) => {
   if (!UUID_RE.test(sid)) {
     return { ok: false, error: 'invalid-session-id' };
   }
-  let match = findConfirmedSessionInRegistry(sid);
-  if (!match) {
-    discoverRuns(APP_DATA_DIR, data.conversationId || '', extractWorkspaces(data));
-    match = findConfirmedSessionInRegistry(sid);
-  }
-  if (!match) {
+  if (!await catalogFor(data).hasSession(sid)) {
     return { ok: false, error: 'unknown-session' };
   }
   return openCodexUri(sid);
